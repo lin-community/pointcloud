@@ -1,0 +1,262 @@
+//! Unit tests verifying `KdTree3D` and `Octree` exhaustively against brute-force oracles.
+
+import core.math
+import core.sort
+import std.testing
+
+struct SpatialTestRng {
+	state: U64
+}
+
+def SpatialTestRng {
+	fun New(seed: U64) -> SpatialTestRng {
+		SpatialTestRng{ state: seed }
+	}
+
+	fun NextU64(var self) -> U64 {
+		self.state = self.state + 0x9E3779B97F4A7C15u64
+		var z = self.state
+		z = (z ^ (z >> 30u64)) * 0xBF58476D1CE4E5B9u64
+		z = (z ^ (z >> 27u64)) * 0x94D049BB133111EBu64
+		z ^ (z >> 31u64)
+	}
+
+	fun NextF64Range(var self, lo: F64, hi: F64) -> F64 {
+		let u = (self.NextU64() >> 11u64) as F64 / 9007199254740992.0
+		lo + u * (hi - lo)
+	}
+}
+
+fun CmpOracleNb(a: NeighborResult, b: NeighborResult) -> Ordering {
+	if a.distSq < b.distSq {
+		return .Less
+	}
+	if a.distSq > b.distSq {
+		return .Greater
+	}
+	if a.index < b.index {
+		.Less
+	} else if a.index > b.index {
+		.Greater
+	} else {
+		.Equal
+	}
+}
+
+fun BruteKnn(cloud: PointCloud, query: Vec3, k: I64) -> List[NeighborResult] {
+	var all = List[NeighborResult].WithCapacity(cloud.Len())
+	var i: I64 = 0
+	for i < cloud.Len() {
+		let p = cloud.points[i]
+		let d2 = query.DistSq(p.Position())
+		all.Push(NeighborResult.New(i, d2))
+		i += 1
+	}
+	sort.SortBy[List[NeighborResult], NeighborResult](var all, CmpOracleNb)
+	let limit = if k < all.Len() { k } else { all.Len() }
+	let out = List[NeighborResult].WithCapacity(limit)
+	i = 0
+	for i < limit {
+		out.Push(all[i])
+		i += 1
+	}
+	out
+}
+
+fun BruteRadius(cloud: PointCloud, query: Vec3, radius: F64) -> List[NeighborResult] {
+	let r2 = radius * radius
+	var out = List[NeighborResult].New()
+	var i: I64 = 0
+	for i < cloud.Len() {
+		let d2 = query.DistSq(cloud.points[i].Position())
+		if d2 <= r2 {
+			out.Push(NeighborResult.New(i, d2))
+		}
+		i += 1
+	}
+	sort.SortBy[List[NeighborResult], NeighborResult](var out, CmpOracleNb)
+	out
+}
+
+fun BruteBox(cloud: PointCloud, bounds: Aabb3D) -> List[I64] {
+	let out = List[I64].New()
+	var i: I64 = 0
+	for i < cloud.Len() {
+		if bounds.Contains(cloud.points[i].Position()) {
+			out.Push(i)
+		}
+		i += 1
+	}
+	out
+}
+
+fun MakeRandomCloud(n: I64, seed: U64) -> PointCloud {
+	var rng = SpatialTestRng.New(seed)
+	var cloud = PointCloud.WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		let x = rng.NextF64Range(-50.0, 50.0)
+		let y = rng.NextF64Range(-50.0, 50.0)
+		let z = rng.NextF64Range(-50.0, 50.0)
+		cloud.Push(Point3D.New(x, y, z))
+		i += 1
+	}
+	cloud
+}
+
+@Test
+fun TestKdTreeMatchesBruteForceOracle(t: ^testing.Test) {
+	let cloud = MakeRandomCloud(240, 12345u64)
+	let tree = KdTree3D.Build(cloud)
+	t.Equal(tree.Len(), 240)
+	t.Assert(!tree.IsEmpty())
+
+	var rng = SpatialTestRng.New(99999u64)
+	let ks: Array[I64, 5] = [1, 3, 8, 25, 300]
+	let radii: Array[F64, 4] = [0.0, 6.5, 18.0, 45.0]
+
+	var qi: I64 = 0
+	for qi < 20 {
+		let q = if qi == 0 {
+			cloud.points[42].Position()
+		} else if qi == 1 {
+			Vec3.New(200.0, -200.0, 150.0)
+		} else {
+			Vec3.New(rng.NextF64Range(-60.0, 60.0), rng.NextF64Range(-60.0, 60.0), rng.NextF64Range(-60.0, 60.0))
+		}
+
+		// Verify Nearest matches first entry of NearestK
+		let nearest = t.AssertSome(tree.Nearest(q))
+		let exp1 = BruteKnn(cloud, q, 1)
+		t.Equal(nearest.index, exp1[0].index)
+		t.Assert(math.Abs(nearest.distSq - exp1[0].distSq) < 1e-10)
+
+		// Verify NearestK across multiple k values
+		var ki: I64 = 0
+		for ki < 5 {
+			let k = ks[ki]
+			let got = tree.NearestK(q, k)
+			let exp = BruteKnn(cloud, q, k)
+			t.Equal(got.Len(), exp.Len())
+			var j: I64 = 0
+			for j < exp.Len() {
+				t.Equal(got[j].index, exp[j].index)
+				t.Assert(math.Abs(got[j].distSq - exp[j].distSq) < 1e-10)
+				j += 1
+			}
+			ki += 1
+		}
+
+		// Verify RadiusSearch across multiple radii
+		var ri: I64 = 0
+		for ri < 4 {
+			let r = radii[ri]
+			let got = tree.RadiusSearch(q, r)
+			let exp = BruteRadius(cloud, q, r)
+			t.Equal(got.Len(), exp.Len())
+			var j: I64 = 0
+			for j < exp.Len() {
+				t.Equal(got[j].index, exp[j].index)
+				t.Assert(math.Abs(got[j].distSq - exp[j].distSq) < 1e-10)
+				j += 1
+			}
+			ri += 1
+		}
+		qi += 1
+	}
+}
+
+@Test
+fun TestKdTreeEdgeCasesDuplicatesAndCollinear(t: ^testing.Test) {
+	let emptyTree = KdTree3D.Build(PointCloud.New())
+	t.Assert(emptyTree.IsEmpty())
+	t.AssertNone(emptyTree.Nearest(Vec3.Zero()))
+	t.Equal(emptyTree.NearestK(Vec3.Zero(), 5).Len(), 0)
+	t.Equal(emptyTree.RadiusSearch(Vec3.Zero(), 10.0).Len(), 0)
+
+	// Coincident points stress test for 3-way partition QuickSelect
+	var dup = PointCloud.New()
+	var i: I64 = 0
+	for i < 40 {
+		dup.Push(Point3D.New(5.0, -2.0, 1.0))
+		i += 1
+	}
+	dup.Push(Point3D.New(6.0, -2.0, 1.0))
+	let dupTree = KdTree3D.Build(dup)
+	let res = dupTree.NearestK(Vec3.New(5.0, -2.0, 1.0), 40)
+	t.Equal(res.Len(), 40)
+	i = 0
+	for i < 40 {
+		t.Equal(res[i].index, i)
+		t.Assert(res[i].distSq < 1e-15)
+		i += 1
+	}
+	t.Equal(dupTree.RadiusSearch(Vec3.New(5.0, -2.0, 1.0), 0.5).Len(), 40)
+	t.Equal(dupTree.RadiusSearch(Vec3.New(5.0, -2.0, 1.0), 1.5).Len(), 41)
+}
+
+@Test
+fun TestOctreeMatchesBruteForceOracle(t: ^testing.Test) {
+	let cloud = MakeRandomCloud(260, 77777u64)
+	let oct = Octree.Build(cloud, 8, 6)
+	t.Equal(oct.Len(), 260)
+	t.Equal(oct.MaxDepth(), 8)
+	t.Equal(oct.LeafCapacity(), 6)
+	t.Assert(oct.NodeCount() > 1)
+	_ = t.AssertSome(oct.Bounds())
+
+	let shallowOct = Octree.Build(cloud, 1, 1)
+	t.Equal(shallowOct.MaxDepth(), 1)
+	t.Equal(shallowOct.LeafCapacity(), 1)
+
+	var rng = SpatialTestRng.New(54321u64)
+	var qi: I64 = 0
+	for qi < 20 {
+		let cx = rng.NextF64Range(-40.0, 40.0)
+		let cy = rng.NextF64Range(-40.0, 40.0)
+		let cz = rng.NextF64Range(-40.0, 40.0)
+		let hx = rng.NextF64Range(5.0, 30.0)
+		let hy = rng.NextF64Range(5.0, 30.0)
+		let hz = rng.NextF64Range(5.0, 30.0)
+		let qBox = Aabb3D.FromCenterHalfExtents(Vec3.New(cx, cy, cz), Vec3.New(hx, hy, hz))
+
+		let gotBox = oct.QueryBox(qBox)
+		let gotShallow = shallowOct.QueryBox(qBox)
+		let expBox = BruteBox(cloud, qBox)
+		t.Equal(gotBox.Len(), expBox.Len())
+		t.Equal(gotShallow.Len(), expBox.Len())
+		var j: I64 = 0
+		for j < expBox.Len() {
+			t.Equal(gotBox[j], expBox[j])
+			t.Equal(gotShallow[j], expBox[j])
+			j += 1
+		}
+
+		let r = rng.NextF64Range(5.0, 35.0)
+		let gotRad = oct.QueryRadius(Vec3.New(cx, cy, cz), r)
+		let expRad = BruteRadius(cloud, Vec3.New(cx, cy, cz), r)
+		t.Equal(gotRad.Len(), expRad.Len())
+		j = 0
+		for j < expRad.Len() {
+			t.Equal(gotRad[j].index, expRad[j].index)
+			t.Assert(math.Abs(gotRad[j].distSq - expRad[j].distSq) < 1e-10)
+			j += 1
+		}
+		qi += 1
+	}
+
+	// Empty and coincident clouds terminate cleanly
+	let emptyOct = Octree.BuildDefault(PointCloud.New())
+	t.Assert(emptyOct.IsEmpty())
+	t.AssertNone(emptyOct.Bounds())
+	t.Equal(emptyOct.QueryBox(Aabb3D.New(-1.0, -1.0, -1.0, 1.0, 1.0, 1.0)).Len(), 0)
+
+	var coincident = PointCloud.New()
+	var c: I64 = 0
+	for c < 30 {
+		coincident.Push(Point3D.New(1.0, 2.0, 3.0))
+		c += 1
+	}
+	let cOct = Octree.Build(coincident, 12, 2)
+	t.Equal(cOct.QueryRadius(Vec3.New(1.0, 2.0, 3.0), 0.1).Len(), 30)
+}

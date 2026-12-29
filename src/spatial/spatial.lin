@@ -1,0 +1,764 @@
+//! Spatial indexing structures for 3D point clouds: balanced `KdTree3D` and `Octree` (`pointcloud.spatial`).
+
+import core.math
+import core.sort
+import pointcloud.types { Aabb3D; Point3D; PointCloud; Vec3 }
+
+/// Search hit returned by nearest-neighbor and radius queries.
+pub struct NeighborResult {
+	pub index: I64
+	pub distSq: F64
+	pub dist: F64
+}
+
+def NeighborResult {
+	/// Creates a `NeighborResult` from point index and squared distance.
+	pub fun New(index: I64, distSq: F64) -> NeighborResult {
+		NeighborResult{
+			index: index
+			distSq: distSq
+			dist: math.Sqrt(if distSq > 0.0 { distSq } else { 0.0 })
+		}
+	}
+}
+
+struct KdNode {
+	pointIdx: I64
+	axis: U8
+	split: F64
+	left: I64
+	right: I64
+}
+
+struct HeapEntry {
+	index: I64
+	distSq: F64
+}
+
+fun CmpNeighbor(a: NeighborResult, b: NeighborResult) -> Ordering {
+	if a.distSq < b.distSq {
+		return .Less
+	}
+	if a.distSq > b.distSq {
+		return .Greater
+	}
+	if a.index < b.index {
+		.Less
+	} else if a.index > b.index {
+		.Greater
+	} else {
+		.Equal
+	}
+}
+
+fun CmpI64(a: I64, b: I64) -> Ordering {
+	if a < b {
+		.Less
+	} else if a > b {
+		.Greater
+	} else {
+		.Equal
+	}
+}
+
+fun HeapIsWorse(a: HeapEntry, b: HeapEntry) -> Bool {
+	if a.distSq > b.distSq {
+		return true
+	}
+	if a.distSq < b.distSq {
+		return false
+	}
+	a.index > b.index
+}
+
+fun HeapSiftUp(heap: List[HeapEntry], startIdx: I64) {
+	var i = startIdx
+	for i > 0 {
+		let parent = (i - 1) / 2
+		let cur = heap[i]
+		let par = heap[parent]
+		if HeapIsWorse(cur, par) {
+			heap.Set(i, par)
+			heap.Set(parent, cur)
+			i = parent
+		} else {
+			break
+		}
+	}
+}
+
+fun HeapSiftDown(heap: List[HeapEntry], startIdx: I64) {
+	let n = heap.Len()
+	var i = startIdx
+	for {
+		let left = i * 2 + 1
+		if left >= n {
+			break
+		}
+		let right = left + 1
+		var largest = left
+		if right < n && HeapIsWorse(heap[right], heap[left]) {
+			largest = right
+		}
+		if HeapIsWorse(heap[largest], heap[i]) {
+			let tmp = heap[i]
+			heap.Set(i, heap[largest])
+			heap.Set(largest, tmp)
+			i = largest
+		} else {
+			break
+		}
+	}
+}
+
+fun SwapI64(arr: List[I64], i: I64, j: I64) {
+	if i == j {
+		return
+	}
+	let tmp = arr[i]
+	arr.Set(i, arr[j])
+	arr.Set(j, tmp)
+}
+
+/// Balanced 3D KD-Tree supporting exact k-nearest-neighbor and spherical radius queries.
+pub struct KdTree3D {
+	xs: List[F64]
+	ys: List[F64]
+	zs: List[F64]
+	nodes: List[KdNode]
+	root: I64
+}
+
+def KdTree3D {
+	/// Builds a balanced 3D KD-Tree from all points in `cloud`.
+	pub fun Build(cloud: PointCloud) -> KdTree3D {
+		KdTree3D.BuildFromPoints(cloud.AsSlice())
+	}
+
+	/// Builds a balanced 3D KD-Tree from a slice of `Point3D`.
+	pub fun BuildFromPoints(points: Slice[Point3D]) -> KdTree3D {
+		let n = points.Len()
+		let xs = List[F64].WithCapacity(n)
+		let ys = List[F64].WithCapacity(n)
+		let zs = List[F64].WithCapacity(n)
+		var order = List[I64].WithCapacity(n)
+		var i: I64 = 0
+		for i < n {
+			let p = points[i]
+			xs.Push(p.x)
+			ys.Push(p.y)
+			zs.Push(p.z)
+			order.Push(i)
+			i += 1
+		}
+		var tree = KdTree3D{
+			xs: xs
+			ys: ys
+			zs: zs
+			nodes: List[KdNode].WithCapacity(n)
+			root: -1
+		}
+		if n > 0 {
+			tree.root = tree.BuildRecursive(order, 0, n)
+		}
+		tree
+	}
+
+	/// Returns the number of indexed points.
+	pub fun Len(self) -> I64 {
+		self.xs.Len()
+	}
+
+	/// Returns `true` if the tree indexes zero points.
+	pub fun IsEmpty(self) -> Bool {
+		self.xs.Len() == 0
+	}
+
+	fun Coord(self, ptIdx: I64, axis: U8) -> F64 {
+		if axis == 0u8 {
+			self.xs[ptIdx]
+		} else if axis == 1u8 {
+			self.ys[ptIdx]
+		} else {
+			self.zs[ptIdx]
+		}
+	}
+
+	fun QuickSelect(self, order: List[I64], lo: I64, hi: I64, target: I64, axis: U8) {
+		var left = lo
+		var right = hi - 1
+		for left < right {
+			let mid = left + (right - left) / 2
+			let aVal = self.Coord(order[left], axis)
+			let bVal = self.Coord(order[mid], axis)
+			let cVal = self.Coord(order[right], axis)
+			var pivotIdx = mid
+			if (aVal <= bVal && bVal <= cVal) || (cVal <= bVal && bVal <= aVal) {
+				pivotIdx = mid
+			} else if (bVal <= aVal && aVal <= cVal) || (cVal <= aVal && aVal <= bVal) {
+				pivotIdx = left
+			} else {
+				pivotIdx = right
+			}
+			let pivotVal = self.Coord(order[pivotIdx], axis)
+
+			// 3-way Dutch National Flag partition handles duplicate coordinates in O(n)
+			var lt = left
+			var i = left
+			var gt = right
+			for i <= gt {
+				let v = self.Coord(order[i], axis)
+				if v < pivotVal {
+					SwapI64(order, lt, i)
+					lt += 1
+					i += 1
+				} else if v > pivotVal {
+					SwapI64(order, i, gt)
+					gt -= 1
+				} else {
+					i += 1
+				}
+			}
+
+			if target < lt {
+				right = lt - 1
+			} else if target > gt {
+				left = gt + 1
+			} else {
+				return
+			}
+		}
+	}
+
+	fun BuildRecursive(var self, order: List[I64], lo: I64, hi: I64) -> I64 {
+		if lo >= hi {
+			return -1
+		}
+		if lo + 1 == hi {
+			let ptIdx = order[lo]
+			let nodeIdx = self.nodes.Len()
+			self.nodes.Push(KdNode{
+				pointIdx: ptIdx
+				axis: 0u8
+				split: self.xs[ptIdx]
+				left: -1
+				right: -1
+			})
+			return nodeIdx
+		}
+
+		// Pick split axis with largest bounding spread
+		let p0 = order[lo]
+		var minX = self.xs[p0]
+		var maxX = minX
+		var minY = self.ys[p0]
+		var maxY = minY
+		var minZ = self.zs[p0]
+		var maxZ = minZ
+		var i = lo + 1
+		for i < hi {
+			let pi = order[i]
+			let x = self.xs[pi]
+			let y = self.ys[pi]
+			let z = self.zs[pi]
+			if x < minX {
+				minX = x
+			}
+			if x > maxX {
+				maxX = x
+			}
+			if y < minY {
+				minY = y
+			}
+			if y > maxY {
+				maxY = y
+			}
+			if z < minZ {
+				minZ = z
+			}
+			if z > maxZ {
+				maxZ = z
+			}
+			i += 1
+		}
+		let dx = maxX - minX
+		let dy = maxY - minY
+		let dz = maxZ - minZ
+		var axis = 0u8
+		if dy >= dx && dy >= dz {
+			axis = 1u8
+		} else if dz >= dx && dz >= dy {
+			axis = 2u8
+		}
+
+		let mid = lo + (hi - lo) / 2
+		self.QuickSelect(order, lo, hi, mid, axis)
+
+		let ptIdx = order[mid]
+		let splitVal = self.Coord(ptIdx, axis)
+		let nodeIdx = self.nodes.Len()
+		self.nodes.Push(KdNode{
+			pointIdx: ptIdx
+			axis: axis
+			split: splitVal
+			left: -1
+			right: -1
+		})
+		let leftIdx = self.BuildRecursive(order, lo, mid)
+		let rightIdx = self.BuildRecursive(order, mid + 1, hi)
+		self.nodes.Set(nodeIdx, KdNode{
+			pointIdx: ptIdx
+			axis: axis
+			split: splitVal
+			left: leftIdx
+			right: rightIdx
+		})
+		nodeIdx
+	}
+
+	/// Returns the single nearest point to `query`, or `.None` if the tree is empty.
+	pub fun Nearest(self, query: Vec3) -> ?NeighborResult {
+		let res = self.NearestK(query, 1)
+		if res.Len() == 0 {
+			return .None
+		}
+		.Some(res[0])
+	}
+
+	/// Returns up to `k` nearest points to `query`, sorted ascending by `(distSq, index)`.
+	pub fun NearestK(self, query: Vec3, k: I64) -> List[NeighborResult] {
+		if k <= 0 || self.root < 0 || !query.IsFinite() {
+			return []
+		}
+		let cap = if k < self.xs.Len() { k } else { self.xs.Len() }
+		var heap = List[HeapEntry].WithCapacity(cap)
+		self.SearchKnn(self.root, query, cap, heap)
+
+		var out = List[NeighborResult].WithCapacity(heap.Len())
+		var i: I64 = 0
+		for i < heap.Len() {
+			let e = heap[i]
+			out.Push(NeighborResult.New(e.index, e.distSq))
+			i += 1
+		}
+		sort.SortBy[List[NeighborResult], NeighborResult](var out, CmpNeighbor)
+		out
+	}
+
+	fun SearchKnn(self, nodeIdx: I64, query: Vec3, k: I64, heap: List[HeapEntry]) {
+		if nodeIdx < 0 {
+			return
+		}
+		let node = self.nodes[nodeIdx]
+		let pi = node.pointIdx
+		let dx = query.x - self.xs[pi]
+		let dy = query.y - self.ys[pi]
+		let dz = query.z - self.zs[pi]
+		let d2 = dx * dx + dy * dy + dz * dz
+		let cand = HeapEntry{ index: pi; distSq: d2 }
+
+		if heap.Len() < k {
+			heap.Push(cand)
+			HeapSiftUp(heap, heap.Len() - 1)
+		} else if HeapIsWorse(heap[0], cand) {
+			heap.Set(0, cand)
+			HeapSiftDown(heap, 0)
+		}
+
+		let qCoord = if node.axis == 0u8 {
+			query.x
+		} else if node.axis == 1u8 {
+			query.y
+		} else {
+			query.z
+		}
+		let diff = qCoord - node.split
+		let nearChild = if diff <= 0.0 { node.left } else { node.right }
+		let farChild = if diff <= 0.0 { node.right } else { node.left }
+
+		self.SearchKnn(nearChild, query, k, heap)
+
+		if farChild >= 0 {
+			let planeDistSq = diff * diff
+			if heap.Len() < k || planeDistSq <= heap[0].distSq {
+				self.SearchKnn(farChild, query, k, heap)
+			}
+		}
+	}
+
+	/// Returns all points within inclusive Euclidean `radius` of `query`, sorted ascending by `(distSq, index)`.
+	pub fun RadiusSearch(self, query: Vec3, radius: F64) -> List[NeighborResult] {
+		if self.root < 0 || !query.IsFinite() || !math.IsFinite(radius) || radius < 0.0 {
+			return []
+		}
+		let r2 = radius * radius
+		var out = List[NeighborResult].New()
+		self.SearchRadius(self.root, query, r2, out)
+		sort.SortBy[List[NeighborResult], NeighborResult](var out, CmpNeighbor)
+		out
+	}
+
+	fun SearchRadius(self, nodeIdx: I64, query: Vec3, r2: F64, out: List[NeighborResult]) {
+		if nodeIdx < 0 {
+			return
+		}
+		let node = self.nodes[nodeIdx]
+		let pi = node.pointIdx
+		let dx = query.x - self.xs[pi]
+		let dy = query.y - self.ys[pi]
+		let dz = query.z - self.zs[pi]
+		let d2 = dx * dx + dy * dy + dz * dz
+		if d2 <= r2 {
+			out.Push(NeighborResult.New(pi, d2))
+		}
+
+		let qCoord = if node.axis == 0u8 {
+			query.x
+		} else if node.axis == 1u8 {
+			query.y
+		} else {
+			query.z
+		}
+		let diff = qCoord - node.split
+		let nearChild = if diff <= 0.0 { node.left } else { node.right }
+		let farChild = if diff <= 0.0 { node.right } else { node.left }
+
+		self.SearchRadius(nearChild, query, r2, out)
+		if farChild >= 0 && diff * diff <= r2 {
+			self.SearchRadius(farChild, query, r2, out)
+		}
+	}
+}
+
+struct OctreeNode {
+	bounds: Aabb3D
+	children: Array[I64, 8]
+	start: I64
+	count: I64
+	isLeaf: Bool
+	depth: I64
+}
+
+/// Hierarchical 3D Octree with configurable max depth and leaf capacity for AABB and radius queries.
+pub struct Octree {
+	xs: List[F64]
+	ys: List[F64]
+	zs: List[F64]
+	indices: List[I64]
+	nodes: List[OctreeNode]
+	root: I64
+	maxDepth: I64
+	leafCapacity: I64
+}
+
+def Octree {
+	/// Builds an `Octree` using default parameters (`maxDepth = 10`, `leafCapacity = 16`).
+	pub fun BuildDefault(cloud: PointCloud) -> Octree {
+		Octree.Build(cloud, 10, 16)
+	}
+
+	/// Builds an `Octree` with configurable `maxDepth` (clamped to `[1, 20]`) and `leafCapacity` (`>= 1`).
+	pub fun Build(cloud: PointCloud, maxDepth: I64, leafCapacity: I64) -> Octree {
+		Octree.BuildFromPoints(cloud.AsSlice(), maxDepth, leafCapacity)
+	}
+
+	/// Builds an `Octree` from a slice of `Point3D`.
+	pub fun BuildFromPoints(points: Slice[Point3D], maxDepth: I64, leafCapacity: I64) -> Octree {
+		let clampedDepth = math.ClampI64(maxDepth, 1, 20)
+		let clampedCap = if leafCapacity < 1 { 1 } else { leafCapacity }
+		let n = points.Len()
+		let xs = List[F64].WithCapacity(n)
+		let ys = List[F64].WithCapacity(n)
+		let zs = List[F64].WithCapacity(n)
+		let initial = List[I64].WithCapacity(n)
+
+		var i: I64 = 0
+		for i < n {
+			let p = points[i]
+			xs.Push(p.x)
+			ys.Push(p.y)
+			zs.Push(p.z)
+			initial.Push(i)
+			i += 1
+		}
+
+		var tree = Octree{
+			xs: xs
+			ys: ys
+			zs: zs
+			indices: List[I64].WithCapacity(n)
+			nodes: List[OctreeNode].New()
+			root: -1
+			maxDepth: clampedDepth
+			leafCapacity: clampedCap
+		}
+		if n == 0 {
+			return tree
+		}
+
+		var minX = xs[0]
+		var maxX = minX
+		var minY = ys[0]
+		var maxY = minY
+		var minZ = zs[0]
+		var maxZ = minZ
+		i = 1
+		for i < n {
+			if xs[i] < minX {
+				minX = xs[i]
+			}
+			if xs[i] > maxX {
+				maxX = xs[i]
+			}
+			if ys[i] < minY {
+				minY = ys[i]
+			}
+			if ys[i] > maxY {
+				maxY = ys[i]
+			}
+			if zs[i] < minZ {
+				minZ = zs[i]
+			}
+			if zs[i] > maxZ {
+				maxZ = zs[i]
+			}
+			i += 1
+		}
+
+		// Ensure non-zero extent along every axis to keep octant splitting well-conditioned
+		let eps = 1e-9
+		let halfSpan = math.Max(math.Max(maxX - minX, maxY - minY), math.Max(maxZ - minZ, eps)) * 0.5 + eps
+		let cx = 0.5 * (minX + maxX)
+		let cy = 0.5 * (minY + maxY)
+		let cz = 0.5 * (minZ + maxZ)
+		let rootBox = Aabb3D.New(
+			cx - halfSpan,
+			cy - halfSpan,
+			cz - halfSpan,
+			cx + halfSpan,
+			cy + halfSpan,
+			cz + halfSpan,
+		)
+		tree.root = tree.BuildNode(initial, rootBox, 0)
+		tree
+	}
+
+	/// Returns the number of indexed points.
+	pub fun Len(self) -> I64 {
+		self.xs.Len()
+	}
+
+	/// Returns `true` if the octree indexes zero points.
+	pub fun IsEmpty(self) -> Bool {
+		self.xs.Len() == 0
+	}
+
+	/// Returns the total number of internal and leaf nodes in the octree.
+	pub fun NodeCount(self) -> I64 {
+		self.nodes.Len()
+	}
+
+	/// Returns the configured maximum tree depth.
+	pub fun MaxDepth(self) -> I64 {
+		self.maxDepth
+	}
+
+	/// Returns the configured maximum leaf point capacity.
+	pub fun LeafCapacity(self) -> I64 {
+		self.leafCapacity
+	}
+
+	/// Returns the root bounding cube, or `.None` if empty.
+	pub fun Bounds(self) -> ?Aabb3D {
+		if self.root < 0 {
+			return .None
+		}
+		.Some(self.nodes[self.root].bounds)
+	}
+
+	fun BuildNode(var self, pts: List[I64], bounds: Aabb3D, depth: I64) -> I64 {
+		let count = pts.Len()
+		let size = bounds.Size()
+		let minDim = math.Min(size.x, math.Min(size.y, size.z))
+
+		if count <= self.leafCapacity || depth >= self.maxDepth || minDim <= 1e-12 {
+			let start = self.indices.Len()
+			var i: I64 = 0
+			for i < count {
+				self.indices.Push(pts[i])
+				i += 1
+			}
+			let nodeIdx = self.nodes.Len()
+			self.nodes.Push(OctreeNode{
+				bounds: bounds
+				children: [-1, -1, -1, -1, -1, -1, -1, -1]
+				start: start
+				count: count
+				isLeaf: true
+				depth: depth
+			})
+			return nodeIdx
+		}
+
+		let center = bounds.Center()
+		var buckets: Array[List[I64], 8] = [[], [], [], [], [], [], [], []]
+		var i: I64 = 0
+		for i < count {
+			let pi = pts[i]
+			var oct: I64 = 0
+			if self.xs[pi] >= center.x {
+				oct = oct | 1
+			}
+			if self.ys[pi] >= center.y {
+				oct = oct | 2
+			}
+			if self.zs[pi] >= center.z {
+				oct = oct | 4
+			}
+			buckets[oct].Push(pi)
+			i += 1
+		}
+
+		let nodeIdx = self.nodes.Len()
+		self.nodes.Push(OctreeNode{
+			bounds: bounds
+			children: [-1, -1, -1, -1, -1, -1, -1, -1]
+			start: 0
+			count: count
+			isLeaf: false
+			depth: depth
+		})
+
+		var children: Array[I64, 8] = [-1, -1, -1, -1, -1, -1, -1, -1]
+		var oct: I64 = 0
+		for oct < 8 {
+			if buckets[oct].Len() > 0 {
+				let cMinX = if (oct & 1) != 0 {
+					center.x
+				} else {
+					bounds.minX
+				}
+				let cMaxX = if (oct & 1) != 0 {
+					bounds.maxX
+				} else {
+					center.x
+				}
+				let cMinY = if (oct & 2) != 0 {
+					center.y
+				} else {
+					bounds.minY
+				}
+				let cMaxY = if (oct & 2) != 0 {
+					bounds.maxY
+				} else {
+					center.y
+				}
+				let cMinZ = if (oct & 4) != 0 {
+					center.z
+				} else {
+					bounds.minZ
+				}
+				let cMaxZ = if (oct & 4) != 0 {
+					bounds.maxZ
+				} else {
+					center.z
+				}
+				let childBox = Aabb3D.New(cMinX, cMinY, cMinZ, cMaxX, cMaxY, cMaxZ)
+				children[oct] = self.BuildNode(buckets[oct], childBox, depth + 1)
+			}
+			oct += 1
+		}
+
+		self.nodes.Set(nodeIdx, OctreeNode{
+			bounds: bounds
+			children: children
+			start: 0
+			count: count
+			isLeaf: false
+			depth: depth
+		})
+		nodeIdx
+	}
+
+	/// Returns sorted point indices whose positions lie inside (inclusive) `queryBounds`.
+	pub fun QueryBox(self, queryBounds: Aabb3D) -> List[I64] {
+		if self.root < 0 || !queryBounds.IsValid() {
+			return []
+		}
+		var out = List[I64].New()
+		self.QueryBoxNode(self.root, queryBounds, out)
+		sort.SortBy[List[I64], I64](var out, CmpI64)
+		out
+	}
+
+	fun QueryBoxNode(self, nodeIdx: I64, queryBounds: Aabb3D, out: List[I64]) {
+		let node = self.nodes[nodeIdx]
+		if !node.bounds.Intersects(queryBounds) {
+			return
+		}
+		if node.isLeaf {
+			let end = node.start + node.count
+			var i = node.start
+			for i < end {
+				let pi = self.indices[i]
+				let p = Vec3.New(self.xs[pi], self.ys[pi], self.zs[pi])
+				if queryBounds.Contains(p) {
+					out.Push(pi)
+				}
+				i += 1
+			}
+			return
+		}
+		var oct: I64 = 0
+		for oct < 8 {
+			let child = node.children[oct]
+			if child >= 0 {
+				self.QueryBoxNode(child, queryBounds, out)
+			}
+			oct += 1
+		}
+	}
+
+	/// Returns all points within inclusive Euclidean `radius` of `center`, sorted ascending by `(distSq, index)`.
+	pub fun QueryRadius(self, center: Vec3, radius: F64) -> List[NeighborResult] {
+		if self.root < 0 || !center.IsFinite() || !math.IsFinite(radius) || radius < 0.0 {
+			return []
+		}
+		let r2 = radius * radius
+		var out = List[NeighborResult].New()
+		self.QueryRadiusNode(self.root, center, r2, out)
+		sort.SortBy[List[NeighborResult], NeighborResult](var out, CmpNeighbor)
+		out
+	}
+
+	fun QueryRadiusNode(self, nodeIdx: I64, center: Vec3, r2: F64, out: List[NeighborResult]) {
+		let node = self.nodes[nodeIdx]
+		if node.bounds.DistSqToPoint(center) > r2 {
+			return
+		}
+		if node.isLeaf {
+			let end = node.start + node.count
+			var i = node.start
+			for i < end {
+				let pi = self.indices[i]
+				let dx = center.x - self.xs[pi]
+				let dy = center.y - self.ys[pi]
+				let dz = center.z - self.zs[pi]
+				let d2 = dx * dx + dy * dy + dz * dz
+				if d2 <= r2 {
+					out.Push(NeighborResult.New(pi, d2))
+				}
+				i += 1
+			}
+			return
+		}
+		var oct: I64 = 0
+		for oct < 8 {
+			let child = node.children[oct]
+			if child >= 0 {
+				self.QueryRadiusNode(child, center, r2, out)
+			}
+			oct += 1
+		}
+	}
+}

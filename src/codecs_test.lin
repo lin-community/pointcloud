@@ -1,0 +1,445 @@
+//! Unit tests for PLY, PCD v0.7, and LAS 1.2/1.4 codecs including round-trips and fail-closed rejection.
+
+import core.math
+import std.testing
+
+fun MakeRichSampleCloud() -> PointCloud {
+	var cloud = PointCloud.New()
+	cloud.hasColor = true
+	cloud.hasNormals = true
+	cloud.hasIntensity = true
+	cloud.hasClassification = true
+	cloud.Push(Point3D.Full(-12.345, 67.891, -0.125, 120.0f32, 0u8, 127u8, 255u8, 0.0f32, 0.0f32, 1.0f32, 2u8))
+	cloud.Push(Point3D.Full(0.0, 0.0, 0.0, 0.0f32, 1u8, 128u8, 254u8, 0.6f32, -0.8f32, 0.0f32, 6u8))
+	cloud.Push(Point3D.Full(1234.567, -890.123, 45.678, 65535.0f32, 255u8, 0u8, 42u8, -0.577f32, 0.577f32, 0.577f32, 17u8))
+	cloud
+}
+
+@Test
+fun TestPlyAsciiAndBinaryRoundTrip(t: ^testing.Test) {
+	let cloud = MakeRichSampleCloud()
+
+	// ASCII round-trip
+	let asciiBytes = t.AssertOk(EncodePly(cloud, .Ascii))
+	let decAscii = t.AssertOk(DecodePly(asciiBytes[0..asciiBytes.Len()]))
+	t.Equal(decAscii.Len(), cloud.Len())
+	t.Assert(decAscii.hasColor && decAscii.hasNormals && decAscii.hasIntensity && decAscii.hasClassification)
+
+	// Binary little-endian round-trip
+	let binBytes = t.AssertOk(EncodePly(cloud, .BinaryLittleEndian))
+	let decBin = t.AssertOk(DecodePly(binBytes[0..binBytes.Len()]))
+	t.Equal(decBin.Len(), cloud.Len())
+	t.Assert(decBin.hasColor && decBin.hasNormals && decBin.hasIntensity && decBin.hasClassification)
+
+	var i: I64 = 0
+	for i < cloud.Len() {
+		let orig = cloud.points[i]
+		let a = decAscii.points[i]
+		let b = decBin.points[i]
+		t.Assert(orig.Position().ApproxEq(a.Position(), 1e-9))
+		t.Assert(orig.Position().ApproxEq(b.Position(), 1e-12))
+		t.Equal(a.r, orig.r)
+		t.Equal(a.g, orig.g)
+		t.Equal(a.b, orig.b)
+		t.Equal(b.r, orig.r)
+		t.Equal(b.g, orig.g)
+		t.Equal(b.b, orig.b)
+		t.Equal(a.classification, orig.classification)
+		t.Equal(b.classification, orig.classification)
+		t.Assert(math.Abs((a.intensity - orig.intensity) as F64) < 1e-3)
+		t.Assert(math.Abs((b.intensity - orig.intensity) as F64) < 1e-6)
+		t.Assert(orig.Normal().ApproxEq(b.Normal(), 1e-6))
+		i += 1
+	}
+
+	// Empty cloud round-trip (both ASCII and Binary)
+	let emptyBin = t.AssertOk(EncodePly(PointCloud.New(), .BinaryLittleEndian))
+	t.Equal(t.AssertOk(DecodePly(emptyBin[0..emptyBin.Len()])).Len(), 0)
+
+	// Extra unknown scalar property skipped cleanly + CRLF tolerance
+	let customPly = "ply\r\nformat ascii 1.0\r\ncomment generated\r\nelement vertex 1\r\nproperty float x\r\nproperty float y\r\nproperty float z\r\nproperty float confidence\r\nend_header\r\n1.5 -2.5 3.5 0.99\r\n"
+	let customCloud = t.AssertOk(DecodePly(customPly.Bytes()))
+	t.Equal(customCloud.Len(), 1)
+	t.Assert(customCloud.points[0].Position().ApproxEq(Vec3.New(1.5, -2.5, 3.5), 1e-6))
+}
+
+@Test
+fun TestPlyFailClosedValidation(t: ^testing.Test) {
+	let e1 = t.AssertErr(DecodePly("".Bytes()))
+	t.Assert(e1.kind == PointCloudErrorKind.InvalidHeader)
+
+	let e2 = t.AssertErr(DecodePly("not_ply\nformat ascii 1.0\nend_header\n".Bytes()))
+	t.Assert(e2.kind == PointCloudErrorKind.InvalidHeader)
+
+	let e3 = t.AssertErr(DecodePly("""
+		ply
+		format binary_big_endian 1.0
+		element vertex 0
+		property float x
+		property float y
+		property float z
+		end_header
+
+		""".Bytes()))
+	t.Assert(e3.kind == PointCloudErrorKind.UnsupportedFormat)
+
+	// Missing z property
+	let e4 = t.AssertErr(DecodePly("""
+		ply
+		format ascii 1.0
+		element vertex 1
+		property float x
+		property float y
+		end_header
+		1 2
+
+		""".Bytes()))
+	t.Assert(e4.kind == PointCloudErrorKind.InvalidHeader)
+
+	// Truncated binary payload
+	let e5 = t.AssertErr(DecodePly("""
+		ply
+		format binary_little_endian 1.0
+		element vertex 2
+		property float x
+		property float y
+		property float z
+		end_header
+		1234
+		""".Bytes()))
+	t.Assert(e5.kind == PointCloudErrorKind.TruncatedData)
+
+	// Crafted huge vertex count rejected before OOM
+	let e6 = t.AssertErr(DecodePly("""
+		ply
+		format binary_little_endian 1.0
+		element vertex 999999999
+		property float x
+		property float y
+		property float z
+		end_header
+
+		""".Bytes()))
+	t.Assert(e6.kind == PointCloudErrorKind.Overflow)
+
+	// Non-finite NaN coordinate rejected
+	let e7 = t.AssertErr(DecodePly("""
+		ply
+		format ascii 1.0
+		element vertex 1
+		property float x
+		property float y
+		property float z
+		end_header
+		NaN 1.0 2.0
+
+		""".Bytes()))
+	t.Assert(e7.kind == PointCloudErrorKind.MalformedData)
+
+	// Trailing garbage bytes in binary payload rejected
+	let validBin = t.AssertOk(EncodePly(PointCloud.New(), .BinaryLittleEndian))
+	let withTrailing = List[U8].WithCapacity(validBin.Len() + 4)
+	withTrailing.AppendSlice(validBin[0..validBin.Len()])
+	withTrailing.Push(0xAAu8)
+	let e8 = t.AssertErr(DecodePly(withTrailing[0..withTrailing.Len()]))
+	t.Assert(e8.kind == PointCloudErrorKind.MalformedData)
+}
+
+@Test
+fun TestPcdAsciiAndBinaryRoundTrip(t: ^testing.Test) {
+	let cloud = MakeRichSampleCloud()
+
+	let asciiBytes = t.AssertOk(EncodePcd(cloud, .Ascii))
+	let decAscii = t.AssertOk(DecodePcd(asciiBytes[0..asciiBytes.Len()]))
+	t.Equal(decAscii.Len(), cloud.Len())
+	t.Assert(decAscii.hasColor && decAscii.hasNormals && decAscii.hasIntensity && decAscii.hasClassification)
+
+	let binBytes = t.AssertOk(EncodePcd(cloud, .Binary))
+	let decBin = t.AssertOk(DecodePcd(binBytes[0..binBytes.Len()]))
+	t.Equal(decBin.Len(), cloud.Len())
+	t.Assert(decBin.hasColor && decBin.hasNormals && decBin.hasIntensity && decBin.hasClassification)
+
+	var i: I64 = 0
+	for i < cloud.Len() {
+		let orig = cloud.points[i]
+		let a = decAscii.points[i]
+		let b = decBin.points[i]
+		t.Assert(orig.Position().ApproxEq(a.Position(), 1e-9))
+		t.Assert(orig.Position().ApproxEq(b.Position(), 1e-12))
+		t.Equal(a.r, orig.r)
+		t.Equal(a.g, orig.g)
+		t.Equal(a.b, orig.b)
+		t.Equal(b.r, orig.r)
+		t.Equal(b.g, orig.g)
+		t.Equal(b.b, orig.b)
+		t.Equal(a.classification, orig.classification)
+		t.Equal(b.classification, orig.classification)
+		t.Assert(orig.Normal().ApproxEq(b.Normal(), 1e-6))
+		i += 1
+	}
+
+	// Separate r g b fields + VIEWPOINT
+	let sepPcd = """
+		VERSION 0.7
+		FIELDS x y z r g b
+		SIZE 4 4 4 1 1 1
+		TYPE F F F U U U
+		COUNT 1 1 1 1 1 1
+		WIDTH 1
+		HEIGHT 1
+		VIEWPOINT 0 0 0 1 0 0 0
+		POINTS 1
+		DATA ascii
+		2.5 -3.5 4.5 10 20 30
+
+		"""
+	let sepCloud = t.AssertOk(DecodePcd(sepPcd.Bytes()))
+	t.Equal(sepCloud.Len(), 1)
+	t.Assert(sepCloud.hasColor)
+	t.Equal(sepCloud.points[0].r, 10u8)
+	t.Equal(sepCloud.points[0].g, 20u8)
+	t.Equal(sepCloud.points[0].b, 30u8)
+}
+
+@Test
+fun TestPcdFailClosedValidation(t: ^testing.Test) {
+	let e1 = t.AssertErr(DecodePcd("".Bytes()))
+	t.Assert(e1.kind == PointCloudErrorKind.InvalidHeader)
+
+	// Unsupported version
+	let badVer = """
+		VERSION 0.6
+		FIELDS x y z
+		SIZE 4 4 4
+		TYPE F F F
+		COUNT 1 1 1
+		WIDTH 0
+		HEIGHT 1
+		POINTS 0
+		DATA ascii
+
+		"""
+	let e2 = t.AssertErr(DecodePcd(badVer.Bytes()))
+	t.Assert(e2.kind == PointCloudErrorKind.UnsupportedFormat)
+
+	// WIDTH * HEIGHT != POINTS
+	let badPts = """
+		VERSION 0.7
+		FIELDS x y z
+		SIZE 4 4 4
+		TYPE F F F
+		COUNT 1 1 1
+		WIDTH 2
+		HEIGHT 1
+		POINTS 3
+		DATA ascii
+		0 0 0
+		1 1 1
+		2 2 2
+
+		"""
+	let e3 = t.AssertErr(DecodePcd(badPts.Bytes()))
+	t.Assert(e3.kind == PointCloudErrorKind.InvalidHeader)
+
+	// Unsupported binary_compressed
+	let comp = """
+		VERSION 0.7
+		FIELDS x y z
+		SIZE 4 4 4
+		TYPE F F F
+		COUNT 1 1 1
+		WIDTH 1
+		HEIGHT 1
+		POINTS 1
+		DATA binary_compressed
+
+		"""
+	let e4 = t.AssertErr(DecodePcd(comp.Bytes()))
+	t.Assert(e4.kind == PointCloudErrorKind.UnsupportedFormat)
+
+	// Mismatched SIZE vs FIELDS
+	let badSz = """
+		VERSION 0.7
+		FIELDS x y z
+		SIZE 4 4
+		TYPE F F F
+		COUNT 1 1 1
+		WIDTH 0
+		HEIGHT 1
+		POINTS 0
+		DATA ascii
+
+		"""
+	let e5 = t.AssertErr(DecodePcd(badSz.Bytes()))
+	t.Assert(e5.kind == PointCloudErrorKind.InvalidHeader)
+
+	// Truncated binary payload
+	let truncBin = """
+		VERSION 0.7
+		FIELDS x y z
+		SIZE 4 4 4
+		TYPE F F F
+		COUNT 1 1 1
+		WIDTH 2
+		HEIGHT 1
+		POINTS 2
+		DATA binary
+		1234
+		"""
+	let e6 = t.AssertErr(DecodePcd(truncBin.Bytes()))
+	t.Assert(e6.kind == PointCloudErrorKind.TruncatedData)
+
+	// Extra ASCII rows rejected
+	let extraRows = """
+		VERSION 0.7
+		FIELDS x y z
+		SIZE 4 4 4
+		TYPE F F F
+		COUNT 1 1 1
+		WIDTH 1
+		HEIGHT 1
+		POINTS 1
+		DATA ascii
+		1 2 3
+		4 5 6
+
+		"""
+	let e7 = t.AssertErr(DecodePcd(extraRows.Bytes()))
+	t.Assert(e7.kind == PointCloudErrorKind.MalformedData)
+}
+
+@Test
+fun TestLas12And14Format0AndFormat2RoundTrip(t: ^testing.Test) {
+	// Include large geospatial coordinates (UTM-scale) to test offset + scale quantization
+	var cloud = PointCloud.New()
+	cloud.hasColor = true
+	cloud.hasIntensity = true
+	cloud.hasClassification = true
+	cloud.Push(Point3D.Full(500001.123, 4500002.456, 123.789, 512.0f32, 0u8, 127u8, 255u8, 0.0f32, 0.0f32, 0.0f32, 2u8))
+	cloud.Push(Point3D.Full(500010.500, 4500020.250, -45.125, 1024.0f32, 1u8, 128u8, 254u8, 0.0f32, 0.0f32, 0.0f32, 6u8))
+	cloud.Push(Point3D.Full(499990.001, 4499980.999, 0.0, 65535.0f32, 255u8, 64u8, 12u8, 0.0f32, 0.0f32, 0.0f32, 11u8))
+
+	// LAS 1.2 Format 2
+	let opts12 = LasEncodeOptions.V1_2(.Format2, 0.001, 500000.0, 4500000.0, 0.0)
+	let raw12 = t.AssertOk(EncodeLas(cloud, opts12))
+	t.Equal(raw12.Len(), 227 + 3 * 26)
+	let hdr12 = t.AssertOk(DecodeLasHeader(raw12[0..raw12.Len()]))
+	t.Equal(hdr12.versionMajor, 1u8)
+	t.Equal(hdr12.versionMinor, 2u8)
+	t.Equal(hdr12.headerSize, 227u16)
+	t.Equal(hdr12.pointDataRecordFormat, 2u8)
+	t.Equal(hdr12.pointCount, 3u64)
+
+	let dec12 = t.AssertOk(DecodeLas(raw12[0..raw12.Len()]))
+	t.Equal(dec12.Len(), 3)
+	t.Assert(dec12.hasColor && dec12.hasIntensity && dec12.hasClassification)
+
+	// LAS 1.4 Format 0
+	let opts14 = LasEncodeOptions.V1_4(.Format0, 0.001, 500000.0, 4500000.0, 0.0)
+	let raw14 = t.AssertOk(EncodeLas(cloud, opts14))
+	t.Equal(raw14.Len(), 375 + 3 * 20)
+	let hdr14 = t.AssertOk(DecodeLasHeader(raw14[0..raw14.Len()]))
+	t.Equal(hdr14.versionMinor, 4u8)
+	t.Equal(hdr14.headerSize, 375u16)
+	t.Equal(hdr14.pointDataRecordFormat, 0u8)
+	t.Equal(hdr14.pointCount, 3u64)
+
+	let dec14 = t.AssertOk(DecodeLas(raw14[0..raw14.Len()]))
+	t.Equal(dec14.Len(), 3)
+	t.Assert(!dec14.hasColor)
+
+	// Default LAS 1.4 auto-offset Format 2 round-trip + empty LAS 1.4
+	let rawDef = t.AssertOk(EncodeLasDefault(cloud))
+	let decDef = t.AssertOk(DecodeLas(rawDef[0..rawDef.Len()]))
+	t.Equal(decDef.Len(), 3)
+
+	let emptyLas = t.AssertOk(EncodeLasDefault(PointCloud.New()))
+	t.Equal(t.AssertOk(DecodeLas(emptyLas[0..emptyLas.Len()])).Len(), 0)
+
+	var i: I64 = 0
+	for i < cloud.Len() {
+		let orig = cloud.points[i]
+		let p12 = dec12.points[i]
+		let p14 = dec14.points[i]
+		let pDef = decDef.points[i]
+		t.Assert(orig.Position().ApproxEq(p12.Position(), 0.001))
+		t.Assert(orig.Position().ApproxEq(p14.Position(), 0.001))
+		t.Assert(orig.Position().ApproxEq(pDef.Position(), 0.001))
+		t.Equal(p12.r, orig.r)
+		t.Equal(p12.g, orig.g)
+		t.Equal(p12.b, orig.b)
+		t.Equal(pDef.r, orig.r)
+		t.Equal(pDef.g, orig.g)
+		t.Equal(pDef.b, orig.b)
+		t.Equal(p12.classification, orig.classification)
+		t.Equal(p14.classification, orig.classification)
+		t.Assert(math.Abs((p12.intensity - orig.intensity) as F64) < 0.5)
+		i += 1
+	}
+}
+
+@Test
+fun TestLasFailClosedValidation(t: ^testing.Test) {
+	// Truncated below 227 bytes
+	let e1 = t.AssertErr(DecodeLas("LASF".Bytes()))
+	t.Assert(e1.kind == PointCloudErrorKind.TruncatedData)
+
+	// Encode valid LAS 1.2 then tamper with header bytes
+	var sample = PointCloud.New()
+	sample.Push(Point3D.New(1.0, 2.0, 3.0))
+	let valid = t.AssertOk(EncodeLas(sample, LasEncodeOptions.V1_2(.Format0, 0.001, 0.0, 0.0, 0.0)))
+
+	// Bad magic
+	let badMagic = List[U8].WithCapacity(valid.Len())
+	badMagic.AppendSlice(valid[0..valid.Len()])
+	badMagic.Set(0, b'X')
+	let e2 = t.AssertErr(DecodeLas(badMagic[0..badMagic.Len()]))
+	t.Assert(e2.kind == PointCloudErrorKind.InvalidHeader)
+
+	// Unsupported version 1.3
+	let badVer = List[U8].WithCapacity(valid.Len())
+	badVer.AppendSlice(valid[0..valid.Len()])
+	badVer.Set(25, 3u8)
+	let e3 = t.AssertErr(DecodeLas(badVer[0..badVer.Len()]))
+	t.Assert(e3.kind == PointCloudErrorKind.UnsupportedFormat)
+
+	// LAZ compressed bit set
+	let badLaz = List[U8].WithCapacity(valid.Len())
+	badLaz.AppendSlice(valid[0..valid.Len()])
+	badLaz.Set(104, 0x80u8)
+	let e4 = t.AssertErr(DecodeLas(badLaz[0..badLaz.Len()]))
+	t.Assert(e4.kind == PointCloudErrorKind.UnsupportedFormat)
+
+	// Zero scale factor
+	let badScale = List[U8].WithCapacity(valid.Len())
+	badScale.AppendSlice(valid[0..valid.Len()])
+	var s: I64 = 131
+	for s < 139 {
+		badScale.Set(s, 0u8)
+		s += 1
+	}
+	let e5 = t.AssertErr(DecodeLas(badScale[0..badScale.Len()]))
+	t.Assert(e5.kind == PointCloudErrorKind.InvalidHeader)
+
+	// Truncated point record payload
+	let e6 = t.AssertErr(DecodeLas(valid[0..valid.Len() - 5]))
+	t.Assert(e6.kind == PointCloudErrorKind.TruncatedData)
+
+	// LAS 1.4 legacy vs extended point count mismatch
+	let valid14 = t.AssertOk(EncodeLas(sample, LasEncodeOptions.V1_4(.Format0, 0.001, 0.0, 0.0, 0.0)))
+	let mismatch14 = List[U8].WithCapacity(valid14.Len())
+	mismatch14.AppendSlice(valid14[0..valid14.Len()])
+	mismatch14.Set(247, 2u8)
+	let eMismatch = t.AssertErr(DecodeLas(mismatch14[0..mismatch14.Len()]))
+	t.Assert(eMismatch.kind == PointCloudErrorKind.InvalidHeader)
+
+	// Encode overflow: coordinate too far for I32 with tiny scale
+	var huge = PointCloud.New()
+	huge.Push(Point3D.New(1e12, 0.0, 0.0))
+	let e7 = t.AssertErr(EncodeLas(huge, LasEncodeOptions.V1_4(.Format0, 0.001, 0.0, 0.0, 0.0)))
+	t.Assert(e7.kind == PointCloudErrorKind.Overflow)
+
+	// Invalid encode scale
+	let e8 = t.AssertErr(EncodeLas(sample, LasEncodeOptions.V1_4(.Format0, 0.0, 0.0, 0.0, 0.0)))
+	t.Assert(e8.kind == PointCloudErrorKind.InvalidArgument)
+}

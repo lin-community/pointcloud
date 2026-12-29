@@ -1,0 +1,570 @@
+//! PLY (Polygon File Format) ASCII and binary little-endian point cloud codec (`pointcloud.codecs`).
+
+import core.math
+import pointcloud.types { Point3D; PointCloud; PointCloudError }
+import std.strings
+
+/// PLY payload encoding format.
+pub enum PlyFormat {
+	Ascii
+	BinaryLittleEndian
+}
+
+enum PlyScalarType {
+	I8
+	U8
+	I16
+	U16
+	I32
+	U32
+	F32
+	F64
+}
+
+fun ParsePlyScalarType(name: String) -> ?PlyScalarType {
+	if name == "char" || name == "int8" {
+		return .Some(.I8)
+	}
+	if name == "uchar" || name == "uint8" {
+		return .Some(.U8)
+	}
+	if name == "short" || name == "int16" {
+		return .Some(.I16)
+	}
+	if name == "ushort" || name == "uint16" {
+		return .Some(.U16)
+	}
+	if name == "int" || name == "int32" {
+		return .Some(.I32)
+	}
+	if name == "uint" || name == "uint32" {
+		return .Some(.U32)
+	}
+	if name == "float" || name == "float32" {
+		return .Some(.F32)
+	}
+	if name == "double" || name == "float64" {
+		return .Some(.F64)
+	}
+	.None
+}
+
+fun PlyScalarByteSize(t: PlyScalarType) -> I64 {
+	match t {
+		.I8 => 1
+		.U8 => 1
+		.I16 => 2
+		.U16 => 2
+		.I32 => 4
+		.U32 => 4
+		.F32 => 4
+		.F64 => 8
+	}
+}
+
+enum PlyPropRole {
+	X
+	Y
+	Z
+	Nx
+	Ny
+	Nz
+	Red
+	Green
+	Blue
+	Intensity
+	Classification
+	Skip
+}
+
+struct PlyProperty {
+	scalarType: PlyScalarType
+	role: PlyPropRole
+	byteSize: I64
+}
+
+fun ClassifyPlyProp(name: String) -> PlyPropRole {
+	if name == "x" {
+		return .X
+	}
+	if name == "y" {
+		return .Y
+	}
+	if name == "z" {
+		return .Z
+	}
+	if name == "nx" {
+		return .Nx
+	}
+	if name == "ny" {
+		return .Ny
+	}
+	if name == "nz" {
+		return .Nz
+	}
+	if name == "red" || name == "r" {
+		return .Red
+	}
+	if name == "green" || name == "g" {
+		return .Green
+	}
+	if name == "blue" || name == "b" {
+		return .Blue
+	}
+	if name == "intensity" || name == "scalar_intensity" {
+		return .Intensity
+	}
+	if name == "classification" || name == "label" {
+		return .Classification
+	}
+	.Skip
+}
+
+/// Encodes `cloud` into PLY format (`Ascii` or `BinaryLittleEndian`).
+pub fun EncodePly(cloud: PointCloud, format: PlyFormat) -> List[U8] ! PointCloudError {
+	let n = cloud.Len()
+	var i: I64 = 0
+	for i < n {
+		let p = cloud.points[i]
+		if !p.IsFinite() {
+			return .Err(PointCloudError.MalformedData("cannot encode non-finite point coordinates to PLY"))
+		}
+		if cloud.hasNormals &&
+				(!math.IsFinite(p.nx as F64) || !math.IsFinite(p.ny as F64) || !math.IsFinite(p.nz as F64)) {
+			return .Err(PointCloudError.MalformedData("cannot encode non-finite point normal to PLY"))
+		}
+		if cloud.hasIntensity && !math.IsFinite(p.intensity as F64) {
+			return .Err(PointCloudError.MalformedData("cannot encode non-finite intensity to PLY"))
+		}
+		i += 1
+	}
+
+	var out = List[U8].WithCapacity(256 + n * 40)
+	AppendAscii(out, "ply\n")
+	match format {
+		.Ascii => AppendAscii(out, "format ascii 1.0\n")
+		.BinaryLittleEndian => AppendAscii(out, "format binary_little_endian 1.0\n")
+	}
+	AppendAscii(out, "element vertex " + n.ToString() + "\n")
+	AppendAscii(out, "property double x\n")
+	AppendAscii(out, "property double y\n")
+	AppendAscii(out, "property double z\n")
+	if cloud.hasNormals {
+		AppendAscii(out, "property float nx\n")
+		AppendAscii(out, "property float ny\n")
+		AppendAscii(out, "property float nz\n")
+	}
+	if cloud.hasColor {
+		AppendAscii(out, "property uchar red\n")
+		AppendAscii(out, "property uchar green\n")
+		AppendAscii(out, "property uchar blue\n")
+	}
+	if cloud.hasIntensity {
+		AppendAscii(out, "property float intensity\n")
+	}
+	if cloud.hasClassification {
+		AppendAscii(out, "property uchar classification\n")
+	}
+	AppendAscii(out, "end_header\n")
+
+	match format {
+		.Ascii => {
+			i = 0
+			for i < n {
+				let p = cloud.points[i]
+				let sb = StringBuilder.WithCapacity(96)
+				sb.Append(p.x.ToString())
+				sb.Append(" ")
+				sb.Append(p.y.ToString())
+				sb.Append(" ")
+				sb.Append(p.z.ToString())
+				if cloud.hasNormals {
+					sb.Append(" ")
+					sb.Append(p.nx.ToString())
+					sb.Append(" ")
+					sb.Append(p.ny.ToString())
+					sb.Append(" ")
+					sb.Append(p.nz.ToString())
+				}
+				if cloud.hasColor {
+					sb.Append(" ")
+					sb.Append(p.r.ToString())
+					sb.Append(" ")
+					sb.Append(p.g.ToString())
+					sb.Append(" ")
+					sb.Append(p.b.ToString())
+				}
+				if cloud.hasIntensity {
+					sb.Append(" ")
+					sb.Append(p.intensity.ToString())
+				}
+				if cloud.hasClassification {
+					sb.Append(" ")
+					sb.Append(p.classification.ToString())
+				}
+				sb.Append("\n")
+				AppendAscii(out, sb.Build())
+				i += 1
+			}
+		}
+		.BinaryLittleEndian => {
+			i = 0
+			for i < n {
+				let p = cloud.points[i]
+				WriteF64LE(out, p.x)
+				WriteF64LE(out, p.y)
+				WriteF64LE(out, p.z)
+				if cloud.hasNormals {
+					WriteF32LE(out, p.nx)
+					WriteF32LE(out, p.ny)
+					WriteF32LE(out, p.nz)
+				}
+				if cloud.hasColor {
+					out.Push(p.r)
+					out.Push(p.g)
+					out.Push(p.b)
+				}
+				if cloud.hasIntensity {
+					WriteF32LE(out, p.intensity)
+				}
+				if cloud.hasClassification {
+					out.Push(p.classification)
+				}
+				i += 1
+			}
+		}
+	}
+
+	.Ok(out)
+}
+
+fun ReadPlyBinaryScalarAsF64(data: Slice[U8], off: I64, t: PlyScalarType) -> F64 ! PointCloudError {
+	let v = match t {
+		.I8 => data[off] as I8 as F64
+		.U8 => data[off] as F64
+		.I16 => ReadI16LE(data, off) as F64
+		.U16 => ReadU16LE(data, off) as F64
+		.I32 => ReadI32LE(data, off) as F64
+		.U32 => ReadU32LE(data, off) as F64
+		.F32 => ReadF32LE(data, off) as F64
+		.F64 => ReadF64LE(data, off)
+	}
+	if !math.IsFinite(v) {
+		return .Err(PointCloudError.MalformedData("non-finite floating-point value in PLY binary payload"))
+	}
+	.Ok(v)
+}
+
+fun ReadPlyBinaryScalarAsU8(data: Slice[U8], off: I64, t: PlyScalarType) -> U8 ! PointCloudError {
+	match t {
+		.U8 => .Ok(data[off])
+		_ => {
+			let v = try ReadPlyBinaryScalarAsF64(data, off, t)
+			if v < 0.0 || v > 255.0 {
+				return .Err(PointCloudError.MalformedData("PLY byte attribute value out of range 0..255"))
+			}
+			.Ok(math.Round(v) as I64 as U8)
+		}
+	}
+}
+
+fun ParsePlyAsciiScalarAsF64(tok: String, t: PlyScalarType) -> F64 ! PointCloudError {
+	match t {
+		.F32 => ParseFiniteF64(tok, "ply_float")
+		.F64 => ParseFiniteF64(tok, "ply_double")
+		.I8 => match I8.Parse(tok) {
+			.Some(v) => .Ok(v as F64)
+			.None => .Err(PointCloudError.MalformedData("invalid PLY int8 token"))
+		}
+		.U8 => match U8.Parse(tok) {
+			.Some(v) => .Ok(v as F64)
+			.None => .Err(PointCloudError.MalformedData("invalid PLY uint8 token"))
+		}
+		.I16 => match I16.Parse(tok) {
+			.Some(v) => .Ok(v as F64)
+			.None => .Err(PointCloudError.MalformedData("invalid PLY int16 token"))
+		}
+		.U16 => match U16.Parse(tok) {
+			.Some(v) => .Ok(v as F64)
+			.None => .Err(PointCloudError.MalformedData("invalid PLY uint16 token"))
+		}
+		.I32 => match I32.Parse(tok) {
+			.Some(v) => .Ok(v as F64)
+			.None => .Err(PointCloudError.MalformedData("invalid PLY int32 token"))
+		}
+		.U32 => match U32.Parse(tok) {
+			.Some(v) => .Ok(v as F64)
+			.None => .Err(PointCloudError.MalformedData("invalid PLY uint32 token"))
+		}
+	}
+}
+
+/// Decodes a PLY (ASCII or binary little-endian) buffer into a `PointCloud` with strict fail-closed validation.
+pub fun DecodePly(data: Slice[U8]) -> PointCloud ! PointCloudError {
+	if data.Len() == 0 {
+		return .Err(PointCloudError.InvalidHeader("empty PLY input"))
+	}
+
+	var pos: I64 = 0
+	match NextLine(data, pos) {
+		.None => return .Err(PointCloudError.InvalidHeader("missing PLY magic header"))
+		.Some(first) => {
+			if first.0 != "ply" {
+				return .Err(PointCloudError.InvalidHeader("invalid PLY magic signature"))
+			}
+			pos = first.1
+		}
+	}
+
+	var format: ?PlyFormat = .None
+	var vertexCount: I64 = -1
+	var inVertexElement = false
+	var sawOtherNonEmptyElement = false
+	var props = List[PlyProperty].New()
+	var endHeaderFound = false
+
+	var hasX = false
+	var hasY = false
+	var hasZ = false
+	var hasColor = false
+	var hasNormals = false
+	var hasIntensity = false
+	var hasClass = false
+
+	for pos < data.Len() {
+		if pos > MAX_HEADER_BYTES {
+			return .Err(PointCloudError.InvalidHeader("PLY header exceeds maximum allowed size"))
+		}
+		match NextLine(data, pos) {
+			.None => break
+			.Some(item) => {
+				let line = item.0
+				pos = item.1
+				let toks = SplitWs(line)
+				if toks.Len() == 0 {
+					continue
+				}
+				let kw = toks[0]
+				if kw == "comment" || kw == "obj_info" {
+					continue
+				}
+				if kw == "end_header" {
+					if toks.Len() != 1 {
+						return .Err(PointCloudError.InvalidHeader("unexpected tokens after end_header"))
+					}
+					endHeaderFound = true
+					break
+				}
+				if kw == "format" {
+					if toks.Len() != 3 || toks[2] != "1.0" {
+						return .Err(PointCloudError.InvalidHeader("malformed PLY format declaration"))
+					}
+					match format {
+						.Some(_) => return .Err(PointCloudError.InvalidHeader("duplicate PLY format declaration"))
+						.None => {}
+					}
+					if toks[1] == "ascii" {
+						format = .Some(.Ascii)
+					} else if toks[1] == "binary_little_endian" {
+						format = .Some(.BinaryLittleEndian)
+					} else {
+						return .Err(PointCloudError.UnsupportedFormat("unsupported PLY format: " + toks[1]))
+					}
+				} else if kw == "element" {
+					if toks.Len() != 3 {
+						return .Err(PointCloudError.InvalidHeader("malformed PLY element declaration"))
+					}
+					let elemCount = try ParseNonNegI64(toks[2], "element count")
+					if toks[1] == "vertex" {
+						if vertexCount >= 0 {
+							return .Err(PointCloudError.InvalidHeader("duplicate PLY vertex element"))
+						}
+						if elemCount > MAX_DECODE_POINTS {
+							return .Err(PointCloudError.Overflow("PLY vertex count exceeds safety limit"))
+						}
+						vertexCount = elemCount
+						inVertexElement = true
+					} else {
+						inVertexElement = false
+						if elemCount > 0 {
+							sawOtherNonEmptyElement = true
+						}
+					}
+				} else if kw == "property" {
+					if inVertexElement {
+						if toks.Len() != 3 {
+							return .Err(PointCloudError.InvalidHeader("unsupported or malformed PLY vertex property"))
+						}
+						if toks[1] == "list" {
+							return .Err(PointCloudError.UnsupportedFormat("list properties are not supported on PLY vertices"))
+						}
+						match ParsePlyScalarType(toks[1]) {
+							.None => return .Err(PointCloudError.InvalidHeader("unknown PLY property type: " + toks[1]))
+							.Some(st) => {
+								let role = ClassifyPlyProp(toks[2])
+								match role {
+									.X => hasX = true
+									.Y => hasY = true
+									.Z => hasZ = true
+									.Nx => hasNormals = true
+									.Ny => hasNormals = true
+									.Nz => hasNormals = true
+									.Red => hasColor = true
+									.Green => hasColor = true
+									.Blue => hasColor = true
+									.Intensity => hasIntensity = true
+									.Classification => hasClass = true
+									.Skip => {}
+								}
+								props.Push(PlyProperty{ scalarType: st; role: role; byteSize: PlyScalarByteSize(st) })
+							}
+						}
+					}
+				} else {
+					return .Err(PointCloudError.InvalidHeader("unrecognized PLY header keyword: " + kw))
+				}
+			}
+		}
+	}
+
+	if !endHeaderFound {
+		return .Err(PointCloudError.InvalidHeader("PLY header missing end_header"))
+	}
+	let fmt = match format {
+		.Some(f) => f
+		.None => return .Err(PointCloudError.InvalidHeader("PLY header missing format declaration"))
+	}
+	if vertexCount < 0 {
+		return .Err(PointCloudError.InvalidHeader("PLY header missing element vertex"))
+	}
+	if !hasX || !hasY || !hasZ {
+		return .Err(PointCloudError.InvalidHeader("PLY vertex element must define x, y, and z properties"))
+	}
+	if sawOtherNonEmptyElement {
+		return .Err(PointCloudError.UnsupportedFormat("PLY contains non-empty non-vertex elements"))
+	}
+
+	var points = List[Point3D].New()
+	match fmt {
+		.BinaryLittleEndian => {
+			var stride: I64 = 0
+			var pi: I64 = 0
+			for pi < props.Len() {
+				stride += props[pi].byteSize
+				pi += 1
+			}
+			let needed = match CheckedMulI64(vertexCount, stride) {
+				.Some(v) => v
+				.None => return .Err(PointCloudError.Overflow("PLY binary payload size overflow"))
+			}
+			let rem = data.Len() - pos
+			if rem < needed {
+				return .Err(PointCloudError.TruncatedData("PLY binary payload shorter than declared vertex count"))
+			}
+			if rem != needed {
+				return .Err(PointCloudError.MalformedData("PLY binary payload has trailing unexpected bytes"))
+			}
+			points = List[Point3D].WithCapacity(vertexCount)
+			var i: I64 = 0
+			var cursor = pos
+			for i < vertexCount {
+				var pt = Point3D.New(0.0, 0.0, 0.0)
+				var k: I64 = 0
+				for k < props.Len() {
+					let prop = props[k]
+					match prop.role {
+						.X => pt.x = try ReadPlyBinaryScalarAsF64(data, cursor, prop.scalarType)
+						.Y => pt.y = try ReadPlyBinaryScalarAsF64(data, cursor, prop.scalarType)
+						.Z => pt.z = try ReadPlyBinaryScalarAsF64(data, cursor, prop.scalarType)
+						.Nx => pt.nx = try ReadPlyBinaryScalarAsF64(data, cursor, prop.scalarType) as F32
+						.Ny => pt.ny = try ReadPlyBinaryScalarAsF64(data, cursor, prop.scalarType) as F32
+						.Nz => pt.nz = try ReadPlyBinaryScalarAsF64(data, cursor, prop.scalarType) as F32
+						.Red => pt.r = try ReadPlyBinaryScalarAsU8(data, cursor, prop.scalarType)
+						.Green => pt.g = try ReadPlyBinaryScalarAsU8(data, cursor, prop.scalarType)
+						.Blue => pt.b = try ReadPlyBinaryScalarAsU8(data, cursor, prop.scalarType)
+						.Intensity => pt.intensity = try ReadPlyBinaryScalarAsF64(data, cursor, prop.scalarType) as F32
+						.Classification => pt.classification = try ReadPlyBinaryScalarAsU8(data, cursor, prop.scalarType)
+						.Skip => {}
+					}
+					cursor += prop.byteSize
+					k += 1
+				}
+				points.Push(pt)
+				i += 1
+			}
+		}
+		.Ascii => {
+			// Guard initial capacity by remaining bytes (each ASCII vertex needs at least 5 bytes e.g. "0 0 0")
+			let maxPossible = if vertexCount == 0 {
+				0
+			} else {
+				(data.Len() - pos) / 5 + 1
+			}
+			if vertexCount > maxPossible {
+				return .Err(PointCloudError.TruncatedData("PLY ASCII payload too short for declared vertex count"))
+			}
+			points = List[Point3D].WithCapacity(vertexCount)
+			var readCount: I64 = 0
+			for readCount < vertexCount {
+				match NextLine(data, pos) {
+					.None => return .Err(PointCloudError.TruncatedData("unexpected EOF in PLY ASCII vertices"))
+					.Some(item) => {
+						pos = item.1
+						let toks = SplitWs(item.0)
+						if toks.Len() == 0 {
+							continue
+						}
+						if toks.Len() != props.Len() {
+							return .Err(PointCloudError.MalformedData("PLY ASCII vertex column count mismatch"))
+						}
+						var pt = Point3D.New(0.0, 0.0, 0.0)
+						var k: I64 = 0
+						for k < props.Len() {
+							let prop = props[k]
+							let tok = toks[k]
+							match prop.role {
+								.X => pt.x = try ParsePlyAsciiScalarAsF64(tok, prop.scalarType)
+								.Y => pt.y = try ParsePlyAsciiScalarAsF64(tok, prop.scalarType)
+								.Z => pt.z = try ParsePlyAsciiScalarAsF64(tok, prop.scalarType)
+								.Nx => pt.nx = try ParsePlyAsciiScalarAsF64(tok, prop.scalarType) as F32
+								.Ny => pt.ny = try ParsePlyAsciiScalarAsF64(tok, prop.scalarType) as F32
+								.Nz => pt.nz = try ParsePlyAsciiScalarAsF64(tok, prop.scalarType) as F32
+								.Red => pt.r = try ParseU8Checked(tok, "red")
+								.Green => pt.g = try ParseU8Checked(tok, "green")
+								.Blue => pt.b = try ParseU8Checked(tok, "blue")
+								.Intensity => pt.intensity = try ParsePlyAsciiScalarAsF64(tok, prop.scalarType) as F32
+								.Classification => pt.classification = try ParseU8Checked(tok, "classification")
+								.Skip => {
+									_ = try ParsePlyAsciiScalarAsF64(tok, prop.scalarType)
+								}
+							}
+							k += 1
+						}
+						points.Push(pt)
+						readCount += 1
+					}
+				}
+			}
+			// Reject unexpected non-whitespace trailing rows
+			for pos < data.Len() {
+				match NextLine(data, pos) {
+					.None => break
+					.Some(item) => {
+						pos = item.1
+						if SplitWs(item.0).Len() > 0 {
+							return .Err(PointCloudError.MalformedData("PLY ASCII payload has extra vertices beyond header count"))
+						}
+					}
+				}
+			}
+		}
+	}
+
+	.Ok(PointCloud{
+		points: points
+		hasColor: hasColor
+		hasNormals: hasNormals
+		hasIntensity: hasIntensity
+		hasClassification: hasClass
+	})
+}

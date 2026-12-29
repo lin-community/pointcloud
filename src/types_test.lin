@@ -1,0 +1,119 @@
+//! Unit tests for core types (`Vec3`, `Mat4`, `Point3D`, `Aabb3D`, `PointCloud`) via the root facade.
+
+import core.math
+import std.testing
+
+@Test
+fun TestVec3Operations(t: ^testing.Test) {
+	let a = Vec3.New(1.0, 2.0, 3.0)
+	let b = Vec3.New(4.0, -5.0, 6.0)
+	let sum = a.Add(b)
+	t.Assert(sum.ApproxEq(Vec3.New(5.0, -3.0, 9.0), 1e-12))
+
+	let diff = b.Sub(a)
+	t.Assert(diff.ApproxEq(Vec3.New(3.0, -7.0, 3.0), 1e-12))
+
+	t.Assert(math.Abs(a.Dot(b) - 12.0) < 1e-12)
+	let cross = Vec3.New(1.0, 0.0, 0.0).Cross(Vec3.New(0.0, 1.0, 0.0))
+	t.Assert(cross.ApproxEq(Vec3.New(0.0, 0.0, 1.0), 1e-12))
+
+	let unit = t.AssertSome(Vec3.New(3.0, 4.0, 0.0).Normalize())
+	t.Assert(unit.ApproxEq(Vec3.New(0.6, 0.8, 0.0), 1e-12))
+	t.AssertNone(Vec3.Zero().Normalize())
+	t.Assert(math.Abs(Vec3.New(0.0, 0.0, 0.0).Dist(Vec3.New(3.0, 4.0, 12.0)) - 13.0) < 1e-12)
+}
+
+@Test
+fun TestMat4RigidAndNormalTransform(t: ^testing.Test) {
+	let rot = Mat4.RotationZ(math.HALF_PI)
+	let trans = Mat4.Translation(10.0, 20.0, 30.0)
+	let rigid = trans.Mul(rot)
+
+	let p = rigid.TransformPoint(Vec3.New(1.0, 0.0, 2.0))
+	t.Assert(p.ApproxEq(Vec3.New(10.0, 21.0, 32.0), 1e-12))
+
+	let n = rigid.TransformNormal(Vec3.New(1.0, 0.0, 0.0))
+	t.Assert(n.ApproxEq(Vec3.New(0.0, 1.0, 0.0), 1e-12))
+
+	// Non-uniform scale: plane x + y = 0 scaled by (2, 1, 1) has normal proportional to (0.5, 1, 0)
+	let nonUniform = Mat4.Scale(2.0, 1.0, 1.0)
+	let nScaled = nonUniform.TransformNormal(Vec3.New(1.0, 1.0, 0.0))
+	let expected = t.AssertSome(Vec3.New(0.5, 1.0, 0.0).Normalize())
+	t.Assert(nScaled.ApproxEq(expected, 1e-12))
+
+	// RotationX and RotationY checks
+	let rx = Mat4.RotationX(math.HALF_PI).TransformPoint(Vec3.New(0.0, 1.0, 0.0))
+	t.Assert(rx.ApproxEq(Vec3.New(0.0, 0.0, 1.0), 1e-12))
+	let ry = Mat4.RotationY(math.HALF_PI).TransformPoint(Vec3.New(0.0, 0.0, 1.0))
+	t.Assert(ry.ApproxEq(Vec3.New(1.0, 0.0, 0.0), 1e-12))
+}
+
+@Test
+fun TestAabb3DQueries(t: ^testing.Test) {
+	let b1 = Aabb3D.New(0.0, 0.0, 0.0, 2.0, 4.0, 6.0)
+	t.Assert(b1.IsValid())
+	t.Assert(b1.Contains(Vec3.New(1.0, 2.0, 3.0)))
+	t.Assert(b1.Contains(Vec3.New(0.0, 4.0, 6.0)))
+	t.Assert(!b1.Contains(Vec3.New(2.1, 2.0, 3.0)))
+	t.Assert(math.Abs(b1.Volume() - 48.0) < 1e-12)
+	t.Assert(b1.Center().ApproxEq(Vec3.New(1.0, 2.0, 3.0), 1e-12))
+
+	// Distance to point inside = 0; outside corner = sqrt(1^2 + 2^2 + 2^2) = 3 -> distSq = 9
+	t.Assert(math.Abs(b1.DistSqToPoint(Vec3.New(1.0, 1.0, 1.0))) < 1e-12)
+	t.Assert(math.Abs(b1.DistSqToPoint(Vec3.New(3.0, 6.0, 8.0)) - 9.0) < 1e-12)
+
+	let b2 = Aabb3D.New(2.0, 3.0, 5.0, 5.0, 7.0, 9.0)
+	t.Assert(b1.Intersects(b2))
+	let b3 = Aabb3D.New(2.5, 0.0, 0.0, 4.0, 1.0, 1.0)
+	t.Assert(!b1.Intersects(b3))
+
+	let u = b1.Union(b2)
+	t.Assert(math.Abs(u.maxX - 5.0) < 1e-12 && math.Abs(u.minX - 0.0) < 1e-12)
+}
+
+@Test
+fun TestPointCloudBoundsCentroidTransformCrop(t: ^testing.Test) {
+	let empty = PointCloud.New()
+	t.Assert(empty.IsEmpty())
+	t.AssertNone(empty.Bounds())
+	t.AssertNone(empty.Centroid())
+
+	let pts: List[Point3D] = [
+		Point3D.WithNormal(0.0, 0.0, 0.0, 1.0f32, 0.0f32, 0.0f32),
+		Point3D.WithNormal(2.0, 0.0, 0.0, 1.0f32, 0.0f32, 0.0f32),
+		Point3D.WithNormal(2.0, 4.0, 0.0, 1.0f32, 0.0f32, 0.0f32),
+		Point3D.WithNormal(0.0, 4.0, 8.0, 1.0f32, 0.0f32, 0.0f32),
+	]
+	let cloud = PointCloud.FromPoints(pts[0..pts.Len()])
+	t.Equal(cloud.Len(), 4)
+	t.Assert(cloud.hasNormals)
+	t.Assert(!cloud.hasColor)
+
+	let bounds = t.AssertSome(cloud.Bounds())
+	t.Assert(math.Abs(bounds.minX) < 1e-12 && math.Abs(bounds.maxX - 2.0) < 1e-12)
+	t.Assert(math.Abs(bounds.maxY - 4.0) < 1e-12 && math.Abs(bounds.maxZ - 8.0) < 1e-12)
+
+	let c = t.AssertSome(cloud.Centroid())
+	t.Assert(c.ApproxEq(Vec3.New(1.0, 2.0, 2.0), 1e-12))
+
+	let m = Mat4.Translation(1.0, 2.0, 3.0).Mul(Mat4.RotationZ(math.HALF_PI))
+	let transformed = cloud.Transform(m)
+	let p1 = t.AssertSome(transformed.Get(1))
+	t.Assert(p1.Position().ApproxEq(Vec3.New(1.0, 4.0, 3.0), 1e-12))
+	t.Assert(p1.Normal().ApproxEq(Vec3.New(0.0, 1.0, 0.0), 1e-6))
+
+	var inPlace = cloud.Clone()
+	inPlace.TransformInPlace(m)
+	t.Assert(t.AssertSome(inPlace.Get(1)).Position().ApproxEq(p1.Position(), 1e-12))
+
+	let cropped = cloud.CropBox(Aabb3D.New(-0.5, -0.5, -0.5, 2.5, 1.0, 1.0))
+	t.Equal(cropped.Len(), 2)
+	t.Assert(cropped.hasNormals)
+
+	let idxs: List[I64] = [0, 3, 99, -1]
+	let selected = cloud.SelectIndices(idxs[0..idxs.Len()])
+	t.Equal(selected.Len(), 2)
+
+	let err = PointCloudError.InvalidArg("bad")
+	t.Assert(err.ToString().Contains("InvalidArgument"))
+}

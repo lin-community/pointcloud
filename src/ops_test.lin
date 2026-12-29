@@ -1,0 +1,287 @@
+//! Unit tests for voxel downsampling, SOR, Jacobi normal estimation, and RANSAC plane fitting.
+
+import core.math
+import std.testing
+
+struct OpsTestRng {
+	state: U64
+}
+
+def OpsTestRng {
+	fun New(seed: U64) -> OpsTestRng {
+		OpsTestRng{ state: seed }
+	}
+
+	fun NextU64(var self) -> U64 {
+		self.state = self.state + 0x9E3779B97F4A7C15u64
+		var z = self.state
+		z = (z ^ (z >> 30u64)) * 0xBF58476D1CE4E5B9u64
+		z = (z ^ (z >> 27u64)) * 0x94D049BB133111EBu64
+		z ^ (z >> 31u64)
+	}
+
+	fun NextF64Range(var self, lo: F64, hi: F64) -> F64 {
+		let u = (self.NextU64() >> 11u64) as F64 / 9007199254740992.0
+		lo + u * (hi - lo)
+	}
+}
+
+@Test
+fun TestVoxelDownsampleCentroidAndAttributes(t: ^testing.Test) {
+	var cloud = PointCloud.New()
+	cloud.hasColor = true
+	cloud.hasIntensity = true
+	cloud.hasNormals = true
+	cloud.hasClassification = true
+
+	// Voxel (0, 0, 0): 3 points
+	cloud.Push(Point3D.Full(0.1, 0.2, 0.3, 10.0f32, 100u8, 50u8, 0u8, 0.0f32, 0.0f32, 1.0f32, 2u8))
+	cloud.Push(Point3D.Full(0.4, 0.5, 0.6, 20.0f32, 200u8, 100u8, 60u8, 0.0f32, 0.0f32, 1.0f32, 2u8))
+	cloud.Push(Point3D.Full(0.7, 0.8, 0.9, 30.0f32, 150u8, 150u8, 120u8, 0.0f32, 0.0f32, 1.0f32, 5u8))
+
+	// Voxel (1, 0, 0): 2 points
+	cloud.Push(Point3D.Full(1.2, 0.2, 0.2, 40.0f32, 10u8, 20u8, 30u8, 1.0f32, 0.0f32, 0.0f32, 6u8))
+	cloud.Push(Point3D.Full(1.8, 0.8, 0.6, 60.0f32, 30u8, 40u8, 50u8, 1.0f32, 0.0f32, 0.0f32, 6u8))
+
+	let ds = t.AssertOk(VoxelDownsample(cloud, 1.0))
+	t.Equal(ds.Len(), 2)
+	t.Assert(ds.hasColor && ds.hasIntensity && ds.hasNormals && ds.hasClassification)
+
+	let v0 = t.AssertSome(ds.Get(0))
+	t.Assert(v0.Position().ApproxEq(Vec3.New(0.4, 0.5, 0.6), 1e-12))
+	t.Equal(v0.r, 150u8)
+	t.Equal(v0.g, 100u8)
+	t.Equal(v0.b, 60u8)
+	t.Assert(math.Abs(v0.intensity as F64 - 20.0) < 1e-5)
+	t.Assert(v0.Normal().ApproxEq(Vec3.New(0.0, 0.0, 1.0), 1e-6))
+	t.Equal(v0.classification, 2u8)
+
+	let v1 = t.AssertSome(ds.Get(1))
+	t.Assert(v1.Position().ApproxEq(Vec3.New(1.5, 0.5, 0.4), 1e-12))
+	t.Equal(v1.r, 20u8)
+	t.Equal(v1.g, 30u8)
+	t.Equal(v1.b, 40u8)
+	t.Assert(math.Abs(v1.intensity as F64 - 50.0) < 1e-5)
+	t.Equal(v1.classification, 6u8)
+
+	// Invalid voxelSize rejected
+	let err = t.AssertErr(VoxelDownsample(cloud, 0.0))
+	t.Assert(err.kind == PointCloudErrorKind.InvalidArgument)
+	let errNeg = t.AssertErr(VoxelDownsample(cloud, -0.5))
+	t.Assert(errNeg.kind == PointCloudErrorKind.InvalidArgument)
+}
+
+@Test
+fun TestStatisticalOutlierRemovalRemovesSpikes(t: ^testing.Test) {
+	// Dense 5x5x4 regular grid (100 points spaced 0.5 apart)
+	var cloud = PointCloud.New()
+	var ix: I64 = 0
+	for ix < 5 {
+		var iy: I64 = 0
+		for iy < 5 {
+			var iz: I64 = 0
+			for iz < 4 {
+				cloud.Push(Point3D.New(ix as F64 * 0.5, iy as F64 * 0.5, iz as F64 * 0.5))
+				iz += 1
+			}
+			iy += 1
+		}
+		ix += 1
+	}
+
+	// Add 5 far synthetic outlier spikes
+	cloud.Push(Point3D.New(25.0, 25.0, 25.0))
+	cloud.Push(Point3D.New(-30.0, 15.0, 10.0))
+	cloud.Push(Point3D.New(10.0, -40.0, 5.0))
+	cloud.Push(Point3D.New(5.0, 5.0, 50.0))
+	cloud.Push(Point3D.New(-20.0, -20.0, -20.0))
+	t.Equal(cloud.Len(), 105)
+
+	let res = t.AssertOk(StatisticalOutlierRemovalDetailed(cloud, 6, 1.5))
+	t.Equal(res.outlierIndices.Len(), 5)
+	t.Equal(res.inlierIndices.Len(), 100)
+	t.Equal(res.cloud.Len(), 100)
+
+	// Verify the exact 5 outlier indices (100..104) were removed
+	var k: I64 = 0
+	for k < 5 {
+		t.Equal(res.outlierIndices[k], 100 + k)
+		k += 1
+	}
+
+	let simple = t.AssertOk(StatisticalOutlierRemoval(cloud, 6, 1.5))
+	t.Equal(simple.Len(), 100)
+
+	// Uniform symmetric square (zero stdDev) retains all 4 points
+	var square = PointCloud.New()
+	square.Push(Point3D.New(0.0, 0.0, 0.0))
+	square.Push(Point3D.New(1.0, 0.0, 0.0))
+	square.Push(Point3D.New(1.0, 1.0, 0.0))
+	square.Push(Point3D.New(0.0, 1.0, 0.0))
+	let sqRes = t.AssertOk(StatisticalOutlierRemoval(square, 2, 0.0))
+	t.Equal(sqRes.Len(), 4)
+
+	// Empty and singleton clouds
+	t.Equal(t.AssertOk(StatisticalOutlierRemoval(PointCloud.New(), 4, 1.0)).Len(), 0)
+	var single = PointCloud.New()
+	single.Push(Point3D.New(1.0, 2.0, 3.0))
+	t.Equal(t.AssertOk(StatisticalOutlierRemoval(single, 4, 1.0)).Len(), 1)
+
+	let err = t.AssertErr(StatisticalOutlierRemoval(cloud, 0, 1.0))
+	t.Assert(err.kind == PointCloudErrorKind.InvalidArgument)
+}
+
+@Test
+fun TestJacobiEigen3x3Accuracy(t: ^testing.Test) {
+	// Symmetric matrix A = [4, 1, 1; 1, 3, 0; 1, 0, 2]
+	let a00 = 4.0
+	let a01 = 1.0
+	let a02 = 1.0
+	let a11 = 3.0
+	let a12 = 0.0
+	let a22 = 2.0
+	let eig = JacobiEigen3x3(a00, a01, a02, a11, a12, a22)
+
+	// Ascending eigenvalues and trace preservation (4 + 3 + 2 = 9)
+	t.Assert(eig.values[0] <= eig.values[1] && eig.values[1] <= eig.values[2])
+	let trace = eig.values[0] + eig.values[1] + eig.values[2]
+	t.Assert(math.Abs(trace - 9.0) < 1e-12)
+
+	// Verify A * v_i == lambda_i * v_i and orthonormality
+	var i: I64 = 0
+	for i < 3 {
+		let v = eig.vectors[i]
+		let lam = eig.values[i]
+		t.Assert(math.Abs(v.Len() - 1.0) < 1e-12)
+		let av = Vec3.New(
+			a00 * v.x + a01 * v.y + a02 * v.z,
+			a01 * v.x + a11 * v.y + a12 * v.z,
+			a02 * v.x + a12 * v.y + a22 * v.z,
+		)
+		t.Assert(av.ApproxEq(v.Scale(lam), 1e-11))
+		var j = i + 1
+		for j < 3 {
+			t.Assert(math.Abs(v.Dot(eig.vectors[j])) < 1e-12)
+			j += 1
+		}
+		i += 1
+	}
+}
+
+@Test
+fun TestEstimateNormalsPlaneAndSphere(t: ^testing.Test) {
+	// Tilted plane 2x - 3y + 6z = 5 -> unit normal = (2/7, -3/7, 6/7)
+	let trueN = Vec3.New(2.0 / 7.0, -3.0 / 7.0, 6.0 / 7.0)
+	var planeCloud = PointCloud.New()
+	var ix: I64 = -4
+	for ix <= 4 {
+		var iy: I64 = -4
+		for iy <= 4 {
+			let x = ix as F64 * 0.4
+			let y = iy as F64 * 0.4
+			let z = (5.0 - 2.0 * x + 3.0 * y) / 6.0
+			planeCloud.Push(Point3D.New(x, y, z))
+			iy += 1
+		}
+		ix += 1
+	}
+
+	let withNormals = t.AssertOk(EstimateNormals(planeCloud, 9))
+	t.Assert(withNormals.hasNormals)
+	t.Equal(withNormals.Len(), planeCloud.Len())
+	var i: I64 = 0
+	for i < withNormals.Len() {
+		let n = withNormals.points[i].Normal()
+		t.Assert(math.Abs(n.Len() - 1.0) < 1e-5)
+		t.Assert(math.Abs(n.Dot(trueN)) > 0.9999)
+		i += 1
+	}
+
+	// Sphere centered at origin with radius 5.0; orient normals toward origin (inward: -p/5)
+	var sphere = PointCloud.New()
+	var lat: I64 = -5
+	for lat <= 5 {
+		let phi = lat as F64 * 0.25
+		var lon: I64 = 0
+		for lon < 24 {
+			let theta = lon as F64 * (math.TAU / 24.0)
+			let x = 5.0 * math.Cos(phi) * math.Cos(theta)
+			let y = 5.0 * math.Cos(phi) * math.Sin(theta)
+			let z = 5.0 * math.Sin(phi)
+			sphere.Push(Point3D.New(x, y, z))
+			lon += 1
+		}
+		lat += 1
+	}
+	let oriented = t.AssertOk(EstimateNormalsOriented(sphere, 12, Vec3.Zero()))
+	i = 0
+	for i < oriented.Len() {
+		let p = oriented.points[i]
+		let expectedInward = t.AssertSome(p.Position().Scale(-1.0).Normalize())
+		let dot = p.Normal().Dot(expectedInward)
+		t.Assert(dot > 0.95)
+		i += 1
+	}
+
+	// Invalid k and too-small cloud rejected
+	t.Assert(t.AssertErr(EstimateNormals(planeCloud, 2)).kind == PointCloudErrorKind.InvalidArgument)
+	t.Assert(t.AssertErr(EstimateNormals(PointCloud.New(), 5)).kind == PointCloudErrorKind.EmptyCloud)
+}
+
+@Test
+fun TestFitPlaneRansacNoisyPlaneAndOutliers(t: ^testing.Test) {
+	// True plane: (1/3)x + (2/3)y + (2/3)z - 4 = 0  (unit normal = (1/3, 2/3, 2/3), d = -4)
+	let trueN = Vec3.New(1.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0)
+	let trueD = -4.0
+
+	var rng = OpsTestRng.New(202601u64)
+	var cloud = PointCloud.New()
+	// 120 noisy inliers with perpendicular noise in [-0.015, +0.015]
+	var i: I64 = 0
+	for i < 120 {
+		let x = rng.NextF64Range(-10.0, 10.0)
+		let y = rng.NextF64Range(-10.0, 10.0)
+		let baseZ = (4.0 - 1.0 / 3.0 * x - 2.0 / 3.0 * y) / (2.0 / 3.0)
+		let noise = rng.NextF64Range(-0.015, 0.015)
+		cloud.Push(Point3D.New(x + trueN.x * noise, y + trueN.y * noise, baseZ + trueN.z * noise))
+		i += 1
+	}
+
+	// 50 gross outliers far off the plane
+	var o: I64 = 0
+	for o < 50 {
+		let ox = rng.NextF64Range(-30.0, 30.0)
+		let oy = rng.NextF64Range(-30.0, 30.0)
+		let baseZ = (4.0 - 1.0 / 3.0 * ox - 2.0 / 3.0 * oy) / (2.0 / 3.0)
+		let offset = if o % 2 == 0 {
+			rng.NextF64Range(3.0, 15.0)
+		} else {
+			rng.NextF64Range(-15.0, -3.0)
+		}
+		cloud.Push(Point3D.New(ox, oy, baseZ + offset))
+		o += 1
+	}
+
+	let r1 = t.AssertOk(FitPlaneRansac(cloud, 0.04, 300, 42u64))
+	let r2 = t.AssertOk(FitPlaneRansac(cloud, 0.04, 300, 42u64))
+
+	// Exact determinism for identical seed
+	t.Equal(r1.inlierIndices.Len(), r2.inlierIndices.Len())
+	t.Assert(r1.plane.Normal().ApproxEq(r2.plane.Normal(), 1e-15))
+	t.Assert(math.Abs(r1.plane.d - r2.plane.d) < 1e-15)
+
+	// High accuracy plane recovery + full outlier rejection
+	t.Equal(r1.inlierIndices.Len(), 120)
+	t.Equal(r1.outlierIndices.Len(), 50)
+	t.Assert(math.Abs(r1.plane.Normal().Dot(trueN)) > 0.999)
+	t.Assert(math.Abs(r1.plane.d - trueD) < 0.03)
+
+	// Degenerate collinear points rejected
+	var col = PointCloud.New()
+	col.Push(Point3D.New(0.0, 0.0, 0.0))
+	col.Push(Point3D.New(1.0, 1.0, 1.0))
+	col.Push(Point3D.New(2.0, 2.0, 2.0))
+	col.Push(Point3D.New(3.0, 3.0, 3.0))
+	let degErr = t.AssertErr(FitPlaneRansac(col, 0.01, 50, 7u64))
+	t.Assert(degErr.kind == PointCloudErrorKind.DegenerateGeometry)
+}

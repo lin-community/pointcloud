@@ -1,0 +1,76 @@
+//! End-to-end integration tests through the `pointcloud` root `pub import` facade.
+
+import core.math
+import std.testing
+
+@Test
+fun TestEndToEndPointCloudPipelineFacade(t: ^testing.Test) {
+	// Build a synthetic floor plane z = 2.0 (10x10 dense grid) + 4 gross outlier spikes
+	var raw = PointCloud.New()
+	raw.hasColor = true
+	raw.hasIntensity = true
+	raw.hasClassification = true
+
+	var ix: I64 = 0
+	for ix < 10 {
+		var iy: I64 = 0
+		for iy < 10 {
+			let x = ix as F64 * 0.25
+			let y = iy as F64 * 0.25
+			raw.Push(Point3D.Full(x, y, 2.0, 100.0f32, 60u8, 120u8, 180u8, 0.0f32, 0.0f32, 0.0f32, 2u8))
+			iy += 1
+		}
+		ix += 1
+	}
+	raw.Push(Point3D.Full(15.0, 15.0, 20.0, 500.0f32, 255u8, 0u8, 0u8, 0.0f32, 0.0f32, 0.0f32, 7u8))
+	raw.Push(Point3D.Full(-15.0, 15.0, -10.0, 500.0f32, 255u8, 0u8, 0u8, 0.0f32, 0.0f32, 0.0f32, 7u8))
+	raw.Push(Point3D.Full(15.0, -15.0, 18.0, 500.0f32, 255u8, 0u8, 0u8, 0.0f32, 0.0f32, 0.0f32, 7u8))
+	raw.Push(Point3D.Full(-15.0, -15.0, -12.0, 500.0f32, 255u8, 0u8, 0u8, 0.0f32, 0.0f32, 0.0f32, 7u8))
+
+	// 1. Round-trip through PLY binary -> PCD binary -> LAS 1.4 Format 2
+	let plyBuf = t.AssertOk(EncodePly(raw, PlyFormat.BinaryLittleEndian))
+	let fromPly = t.AssertOk(DecodePly(plyBuf[0..plyBuf.Len()]))
+	let pcdBuf = t.AssertOk(EncodePcd(fromPly, PcdFormat.Binary))
+	let fromPcd = t.AssertOk(DecodePcd(pcdBuf[0..pcdBuf.Len()]))
+	let lasBuf = t.AssertOk(EncodeLasDefault(fromPcd))
+	let fromLas = t.AssertOk(DecodeLas(lasBuf[0..lasBuf.Len()]))
+	t.Equal(fromLas.Len(), 104)
+
+	// 2. Remove synthetic spikes with Statistical Outlier Removal
+	let cleaned = t.AssertOk(StatisticalOutlierRemoval(fromLas, 6, 1.5))
+	t.Equal(cleaned.Len(), 100)
+
+	// 3. Downsample onto 0.5m voxel grid (10x10 of 0.25m -> 5x5 = 25 voxels)
+	let downsampled = t.AssertOk(VoxelDownsample(cleaned, 0.5))
+	t.Equal(downsampled.Len(), 25)
+
+	// 4. Estimate normals oriented toward overhead sensor at (1, 1, 10)
+	let withNormals = t.AssertOk(EstimateNormalsOriented(downsampled, 8, Vec3.New(1.0, 1.0, 10.0)))
+	t.Assert(withNormals.hasNormals)
+	var i: I64 = 0
+	for i < withNormals.Len() {
+		let n = withNormals.points[i].Normal()
+		t.Assert(n.ApproxEq(Vec3.New(0.0, 0.0, 1.0), 1e-4))
+		i += 1
+	}
+
+	// 5. Fit dominant plane via RANSAC
+	let ransac = t.AssertOk(FitPlaneRansac(withNormals, 0.02, 100, 7u64))
+	t.Equal(ransac.inlierIndices.Len(), 25)
+	t.Assert(math.Abs(ransac.plane.nz - 1.0) < 1e-4)
+	t.Assert(math.Abs(ransac.plane.d + 2.0) < 1e-3)
+
+	// 6. Query with both KdTree3D and Octree and verify agreement
+	let kd = KdTree3D.Build(withNormals)
+	let oct = Octree.BuildDefault(withNormals)
+	let center = t.AssertSome(withNormals.Centroid())
+	let kdHits = kd.RadiusSearch(center, 0.75)
+	let octHits = oct.QueryRadius(center, 0.75)
+	t.Equal(kdHits.Len(), octHits.Len())
+	t.Assert(kdHits.Len() > 0)
+
+	// 7. Apply rigid transform and crop
+	let shifted = withNormals.Transform(Mat4.Translation(0.0, 0.0, 5.0))
+	let cropped = shifted.CropBox(Aabb3D.New(0.0, 0.0, 6.5, 1.0, 1.0, 7.5))
+	t.Assert(cropped.Len() > 0 && cropped.Len() < shifted.Len())
+}

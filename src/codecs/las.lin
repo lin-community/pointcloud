@@ -1,0 +1,553 @@
+//! ASPRS LAS 1.2 / 1.4 point cloud codec (Public Header + Point Data Record Formats 0 & 2) (`pointcloud.codecs`).
+
+import core.math
+import pointcloud.types { Point3D; PointCloud; PointCloudError }
+
+const LAS_HEADER_SIZE_1_2: I64 = 227
+const LAS_HEADER_SIZE_1_4: I64 = 375
+const LAS_FORMAT_0_LEN: I64 = 20
+const LAS_FORMAT_2_LEN: I64 = 26
+
+/// Supported ASPRS LAS specification minor versions.
+pub enum LasVersion {
+	V1_2
+	V1_4
+}
+
+/// Supported LAS Point Data Record Formats.
+pub enum LasPointFormat {
+	/// 20 bytes/point: XYZ, intensity, return flags, classification, scan angle, user data, point source ID.
+	Format0
+	/// 26 bytes/point: Format 0 + 16-bit RGB color channels.
+	Format2
+}
+
+/// Parsed ASPRS LAS 1.2 / 1.4 public header metadata.
+pub struct LasHeader {
+	pub versionMajor: U8
+	pub versionMinor: U8
+	pub headerSize: U16
+	pub offsetToPointData: U32
+	pub pointDataRecordFormat: U8
+	pub pointDataRecordLength: U16
+	pub pointCount: U64
+	pub scaleX: F64
+	pub scaleY: F64
+	pub scaleZ: F64
+	pub offsetX: F64
+	pub offsetY: F64
+	pub offsetZ: F64
+	pub minX: F64
+	pub minY: F64
+	pub minZ: F64
+	pub maxX: F64
+	pub maxY: F64
+	pub maxZ: F64
+}
+
+/// Configuration options for encoding a `PointCloud` to LAS 1.2 or 1.4.
+pub struct LasEncodeOptions {
+	pub version: LasVersion
+	pub pointFormat: LasPointFormat
+	pub scaleX: F64
+	pub scaleY: F64
+	pub scaleZ: F64
+	pub offsetX: F64
+	pub offsetY: F64
+	pub offsetZ: F64
+}
+
+def LasEncodeOptions {
+	/// Returns default LAS 1.4 options with 1 mm (`0.001`) scale and zero offset.
+	pub fun Default(pointFormat: LasPointFormat) -> LasEncodeOptions {
+		LasEncodeOptions{
+			version: .V1_4
+			pointFormat: pointFormat
+			scaleX: 0.001
+			scaleY: 0.001
+			scaleZ: 0.001
+			offsetX: 0.0
+			offsetY: 0.0
+			offsetZ: 0.0
+		}
+	}
+
+	/// Returns LAS 1.2 options with explicit scale and offset.
+	pub fun V1_2(
+		pointFormat: LasPointFormat,
+		scale: F64,
+		offsetX: F64,
+		offsetY: F64,
+		offsetZ: F64,
+	) -> LasEncodeOptions {
+		LasEncodeOptions{
+			version: .V1_2
+			pointFormat: pointFormat
+			scaleX: scale
+			scaleY: scale
+			scaleZ: scale
+			offsetX: offsetX
+			offsetY: offsetY
+			offsetZ: offsetZ
+		}
+	}
+
+	/// Returns LAS 1.4 options with explicit scale and offset.
+	pub fun V1_4(
+		pointFormat: LasPointFormat,
+		scale: F64,
+		offsetX: F64,
+		offsetY: F64,
+		offsetZ: F64,
+	) -> LasEncodeOptions {
+		LasEncodeOptions{
+			version: .V1_4
+			pointFormat: pointFormat
+			scaleX: scale
+			scaleY: scale
+			scaleZ: scale
+			offsetX: offsetX
+			offsetY: offsetY
+			offsetZ: offsetZ
+		}
+	}
+}
+
+fun QuantizeLasCoord(val: F64, offset: F64, scale: F64) -> I32 ! PointCloudError {
+	if !math.IsFinite(val) {
+		return .Err(PointCloudError.MalformedData("non-finite point coordinate in LAS encode"))
+	}
+	let scaled = math.Round((val - offset) / scale)
+	if !math.IsFinite(scaled) || scaled < -2147483648.0 || scaled > 2147483647.0 {
+		return .Err(PointCloudError.Overflow("LAS quantized coordinate overflows I32 range"))
+	}
+	.Ok(scaled as I64 as I32)
+}
+
+fun ClampIntensityU16(v: F32) -> U16 {
+	let f = v as F64
+	if !math.IsFinite(f) || f <= 0.0 {
+		return 0u16
+	}
+	if f >= 65535.0 {
+		return 65535u16
+	}
+	math.Round(f) as I64 as U16
+}
+
+/// Encodes `cloud` to LAS 1.4 using automatic offset centering and Format 2 (if colored) or Format 0.
+pub fun EncodeLasDefault(cloud: PointCloud) -> List[U8] ! PointCloudError {
+	let fmt = if cloud.hasColor {
+		LasPointFormat.Format2
+	} else {
+		LasPointFormat.Format0
+	}
+	var ox = 0.0
+	var oy = 0.0
+	var oz = 0.0
+	match cloud.Bounds() {
+		.Some(b) => {
+			let c = b.Center()
+			ox = math.Trunc(c.x)
+			oy = math.Trunc(c.y)
+			oz = math.Trunc(c.z)
+		}
+		.None => {}
+	}
+	EncodeLas(cloud, LasEncodeOptions.V1_4(fmt, 0.001, ox, oy, oz))
+}
+
+/// Encodes `cloud` into a standards-compliant LAS 1.2 or LAS 1.4 binary buffer.
+pub fun EncodeLas(cloud: PointCloud, opts: LasEncodeOptions) -> List[U8] ! PointCloudError {
+	if !math.IsFinite(opts.scaleX) || opts.scaleX <= 0.0 || !math.IsFinite(opts.scaleY) ||
+			opts.scaleY <= 0.0 || !math.IsFinite(opts.scaleZ) || opts.scaleZ <= 0.0 {
+		return .Err(PointCloudError.InvalidArg("LAS scale factors must be finite and > 0"))
+	}
+	if !math.IsFinite(opts.offsetX) || !math.IsFinite(opts.offsetY) || !math.IsFinite(opts.offsetZ) {
+		return .Err(PointCloudError.InvalidArg("LAS offsets must be finite"))
+	}
+
+	let n = cloud.Len()
+	let versionMinor = match opts.version {
+		.V1_2 => 2u8
+		.V1_4 => 4u8
+	}
+	let headerSize = match opts.version {
+		.V1_2 => LAS_HEADER_SIZE_1_2
+		.V1_4 => LAS_HEADER_SIZE_1_4
+	}
+	let recordFmt = match opts.pointFormat {
+		.Format0 => 0u8
+		.Format2 => 2u8
+	}
+	let recordLen = match opts.pointFormat {
+		.Format0 => LAS_FORMAT_0_LEN
+		.Format2 => LAS_FORMAT_2_LEN
+	}
+
+	if versionMinor == 2u8 && n > 4294967295 {
+		return .Err(PointCloudError.Overflow("LAS 1.2 point count exceeds U32 maximum"))
+	}
+
+	var minX = 0.0
+	var minY = 0.0
+	var minZ = 0.0
+	var maxX = 0.0
+	var maxY = 0.0
+	var maxZ = 0.0
+	if n > 0 {
+		let p0 = cloud.points[0]
+		let qx0 = try QuantizeLasCoord(p0.x, opts.offsetX, opts.scaleX)
+		let qy0 = try QuantizeLasCoord(p0.y, opts.offsetY, opts.scaleY)
+		let qz0 = try QuantizeLasCoord(p0.z, opts.offsetZ, opts.scaleZ)
+		minX = qx0 as F64 * opts.scaleX + opts.offsetX
+		maxX = minX
+		minY = qy0 as F64 * opts.scaleY + opts.offsetY
+		maxY = minY
+		minZ = qz0 as F64 * opts.scaleZ + opts.offsetZ
+		maxZ = minZ
+		var i: I64 = 1
+		for i < n {
+			let p = cloud.points[i]
+			let qx = try QuantizeLasCoord(p.x, opts.offsetX, opts.scaleX)
+			let qy = try QuantizeLasCoord(p.y, opts.offsetY, opts.scaleY)
+			let qz = try QuantizeLasCoord(p.z, opts.offsetZ, opts.scaleZ)
+			let rx = qx as F64 * opts.scaleX + opts.offsetX
+			let ry = qy as F64 * opts.scaleY + opts.offsetY
+			let rz = qz as F64 * opts.scaleZ + opts.offsetZ
+			if rx < minX {
+				minX = rx
+			}
+			if rx > maxX {
+				maxX = rx
+			}
+			if ry < minY {
+				minY = ry
+			}
+			if ry > maxY {
+				maxY = ry
+			}
+			if rz < minZ {
+				minZ = rz
+			}
+			if rz > maxZ {
+				maxZ = rz
+			}
+			i += 1
+		}
+	}
+
+	let totalBytes = headerSize + n * recordLen
+	var out = List[U8].WithCapacity(totalBytes)
+
+	// 0..4: File Signature "LASF"
+	AppendAscii(out, "LASF")
+	// 4..6: File Source ID
+	WriteU16LE(out, 0u16)
+	// 6..8: Global Encoding
+	WriteU16LE(out, 0u16)
+	// 8..24: Project ID GUID (16 zero bytes)
+	var z: I64 = 0
+	for z < 16 {
+		out.Push(0u8)
+		z += 1
+	}
+	// 24..26: Version Major / Minor
+	out.Push(1u8)
+	out.Push(versionMinor)
+	// 26..58: System Identifier (32 bytes)
+	WriteFixedAscii(out, "lin-pointcloud", 32)
+	// 58..90: Generating Software (32 bytes)
+	WriteFixedAscii(out, "lin-community/pointcloud 0.1.0", 32)
+	// 90..94: Creation Day of Year & Year
+	WriteU16LE(out, 1u16)
+	WriteU16LE(out, 2026u16)
+	// 94..96: Header Size
+	WriteU16LE(out, headerSize as U16)
+	// 96..100: Offset to Point Data
+	WriteU32LE(out, headerSize as U32)
+	// 100..104: Number of Variable Length Records
+	WriteU32LE(out, 0u32)
+	// 104: Point Data Record Format
+	out.Push(recordFmt)
+	// 105..107: Point Data Record Length
+	WriteU16LE(out, recordLen as U16)
+	// 107..111: Legacy Number of Point Records
+	let legacyCount = if n <= 4294967295 { n as U32 } else { 0u32 }
+	WriteU32LE(out, legacyCount)
+	// 111..131: Legacy Number of Points by Return (5 x U32)
+	WriteU32LE(out, legacyCount)
+	WriteU32LE(out, 0u32)
+	WriteU32LE(out, 0u32)
+	WriteU32LE(out, 0u32)
+	WriteU32LE(out, 0u32)
+	// 131..155: Scale Factors
+	WriteF64LE(out, opts.scaleX)
+	WriteF64LE(out, opts.scaleY)
+	WriteF64LE(out, opts.scaleZ)
+	// 155..179: Offsets
+	WriteF64LE(out, opts.offsetX)
+	WriteF64LE(out, opts.offsetY)
+	WriteF64LE(out, opts.offsetZ)
+	// 179..227: Max/Min X, Y, Z
+	WriteF64LE(out, maxX)
+	WriteF64LE(out, minX)
+	WriteF64LE(out, maxY)
+	WriteF64LE(out, minY)
+	WriteF64LE(out, maxZ)
+	WriteF64LE(out, minZ)
+
+	if versionMinor == 4u8 {
+		// 227..235: Start of Waveform Data Packet Record
+		WriteU64LE(out, 0u64)
+		// 235..243: Start of First Extended VLR
+		WriteU64LE(out, 0u64)
+		// 243..247: Number of Extended VLRs
+		WriteU32LE(out, 0u32)
+		// 247..255: Number of Point Records (U64)
+		WriteU64LE(out, n as U64)
+		// 255..375: Number of Points by Return (15 x U64)
+		WriteU64LE(out, n as U64)
+		var rIdx: I64 = 1
+		for rIdx < 15 {
+			WriteU64LE(out, 0u64)
+			rIdx += 1
+		}
+	}
+
+	// Point Data Records
+	var i: I64 = 0
+	for i < n {
+		let p = cloud.points[i]
+		let qx = try QuantizeLasCoord(p.x, opts.offsetX, opts.scaleX)
+		let qy = try QuantizeLasCoord(p.y, opts.offsetY, opts.scaleY)
+		let qz = try QuantizeLasCoord(p.z, opts.offsetZ, opts.scaleZ)
+		WriteI32LE(out, qx)
+		WriteI32LE(out, qy)
+		WriteI32LE(out, qz)
+		WriteU16LE(out, ClampIntensityU16(p.intensity))
+		// Return Number = 1, Number of Returns = 1 -> 0b00_001_001 = 0x09
+		out.Push(0x09u8)
+		out.Push(p.classification)
+		// Scan Angle Rank = 0, User Data = 0, Point Source ID = 0
+		out.Push(0u8)
+		out.Push(0u8)
+		WriteU16LE(out, 0u16)
+		if recordFmt == 2u8 {
+			// Scale 8-bit RGB to 16-bit RGB via v * 257 for lossless >> 8 round-trip
+			let r16 = ((p.r as U16) << 8u16) | (p.r as U16)
+			let g16 = ((p.g as U16) << 8u16) | (p.g as U16)
+			let b16 = ((p.b as U16) << 8u16) | (p.b as U16)
+			WriteU16LE(out, r16)
+			WriteU16LE(out, g16)
+			WriteU16LE(out, b16)
+		}
+		i += 1
+	}
+
+	.Ok(out)
+}
+
+/// Parses and strictly validates an ASPRS LAS 1.2 / 1.4 public header.
+pub fun DecodeLasHeader(data: Slice[U8]) -> LasHeader ! PointCloudError {
+	if data.Len() < LAS_HEADER_SIZE_1_2 {
+		return .Err(PointCloudError.TruncatedData("LAS buffer smaller than 227-byte public header"))
+	}
+	if data[0] != b'L' || data[1] != b'A' || data[2] != b'S' || data[3] != b'F' {
+		return .Err(PointCloudError.InvalidHeader("invalid LAS signature (expected LASF)"))
+	}
+
+	let versionMajor = data[24]
+	let versionMinor = data[25]
+	if versionMajor != 1u8 || (versionMinor != 2u8 && versionMinor != 4u8) {
+		return .Err(PointCloudError.UnsupportedFormat("unsupported LAS version (only 1.2 and 1.4 are supported)"))
+	}
+
+	let headerSize = ReadU16LE(data, 94)
+	let minHeaderSize = if versionMinor == 4u8 {
+		LAS_HEADER_SIZE_1_4
+	} else {
+		LAS_HEADER_SIZE_1_2
+	}
+	if headerSize as I64 < minHeaderSize {
+		return .Err(PointCloudError.InvalidHeader("LAS header size smaller than specification minimum"))
+	}
+	if data.Len() < headerSize as I64 {
+		return .Err(PointCloudError.TruncatedData("LAS buffer truncated before end of public header"))
+	}
+
+	let offsetToPointData = ReadU32LE(data, 96)
+	if offsetToPointData as I64 < headerSize as I64 {
+		return .Err(PointCloudError.InvalidHeader("LAS offset to point data precedes end of public header"))
+	}
+	if offsetToPointData as I64 > data.Len() {
+		return .Err(PointCloudError.TruncatedData("LAS offset to point data exceeds buffer length"))
+	}
+
+	let rawFmt = data[104]
+	// Strip compression bit? No: fail closed on LAZ compressed bit (0x80) or unsupported format!
+	if (rawFmt & 0x80u8) != 0u8 {
+		return .Err(PointCloudError.UnsupportedFormat("LAZ-compressed LAS files are not supported"))
+	}
+	if rawFmt != 0u8 && rawFmt != 2u8 {
+		return .Err(PointCloudError.UnsupportedFormat("unsupported LAS point data record format (only Format 0 and 2 are supported)"))
+	}
+
+	let recordLen = ReadU16LE(data, 105)
+	let minRecordLen = if rawFmt == 2u8 {
+		LAS_FORMAT_2_LEN
+	} else {
+		LAS_FORMAT_0_LEN
+	}
+	if recordLen as I64 < minRecordLen {
+		return .Err(PointCloudError.InvalidHeader("LAS point data record length smaller than format minimum"))
+	}
+
+	let legacyCount = ReadU32LE(data, 107) as U64
+	var pointCount = legacyCount
+	if versionMinor == 4u8 {
+		let extCount = ReadU64LE(data, 247)
+		if legacyCount != 0u64 && extCount != 0u64 && legacyCount != extCount {
+			return .Err(PointCloudError.InvalidHeader("LAS 1.4 legacy and extended point counts disagree"))
+		}
+		pointCount = if extCount != 0u64 {
+			extCount
+		} else {
+			legacyCount
+		}
+	}
+	if pointCount > MAX_DECODE_POINTS as U64 {
+		return .Err(PointCloudError.Overflow("LAS point count exceeds safety limit"))
+	}
+
+	let scaleX = ReadF64LE(data, 131)
+	let scaleY = ReadF64LE(data, 139)
+	let scaleZ = ReadF64LE(data, 147)
+	if !math.IsFinite(scaleX) || scaleX <= 0.0 || !math.IsFinite(scaleY) || scaleY <= 0.0 ||
+			!math.IsFinite(scaleZ) || scaleZ <= 0.0 {
+		return .Err(PointCloudError.InvalidHeader("LAS scale factors must be finite and > 0"))
+	}
+
+	let offsetX = ReadF64LE(data, 155)
+	let offsetY = ReadF64LE(data, 163)
+	let offsetZ = ReadF64LE(data, 171)
+	if !math.IsFinite(offsetX) || !math.IsFinite(offsetY) || !math.IsFinite(offsetZ) {
+		return .Err(PointCloudError.InvalidHeader("LAS coordinate offsets must be finite"))
+	}
+
+	let maxX = ReadF64LE(data, 179)
+	let minX = ReadF64LE(data, 187)
+	let maxY = ReadF64LE(data, 195)
+	let minY = ReadF64LE(data, 203)
+	let maxZ = ReadF64LE(data, 211)
+	let minZ = ReadF64LE(data, 219)
+	if !math.IsFinite(minX) || !math.IsFinite(maxX) || !math.IsFinite(minY) ||
+			!math.IsFinite(maxY) || !math.IsFinite(minZ) || !math.IsFinite(maxZ) {
+		return .Err(PointCloudError.InvalidHeader("LAS header bounding box contains non-finite values"))
+	}
+	if pointCount > 0u64 && (minX > maxX || minY > maxY || minZ > maxZ) {
+		return .Err(PointCloudError.InvalidHeader("LAS header min bound exceeds max bound"))
+	}
+
+	.Ok(LasHeader{
+		versionMajor: versionMajor
+		versionMinor: versionMinor
+		headerSize: headerSize
+		offsetToPointData: offsetToPointData
+		pointDataRecordFormat: rawFmt
+		pointDataRecordLength: recordLen
+		pointCount: pointCount
+		scaleX: scaleX
+		scaleY: scaleY
+		scaleZ: scaleZ
+		offsetX: offsetX
+		offsetY: offsetY
+		offsetZ: offsetZ
+		minX: minX
+		minY: minY
+		minZ: minZ
+		maxX: maxX
+		maxY: maxY
+		maxZ: maxZ
+	})
+}
+
+/// Decodes an ASPRS LAS 1.2 or 1.4 buffer (Point Data Record Format 0 or 2) into a `PointCloud`.
+pub fun DecodeLas(data: Slice[U8]) -> PointCloud ! PointCloudError {
+	let hdr = try DecodeLasHeader(data)
+	let count = hdr.pointCount as I64
+	let stride = hdr.pointDataRecordLength as I64
+	let start = hdr.offsetToPointData as I64
+
+	let payloadBytes = match CheckedMulI64(count, stride) {
+		.Some(v) => v
+		.None => return .Err(PointCloudError.Overflow("LAS point payload byte size overflow"))
+	}
+	if data.Len() - start < payloadBytes {
+		return .Err(PointCloudError.TruncatedData("LAS point data payload truncated before declared point count"))
+	}
+
+	let hasColor = hdr.pointDataRecordFormat == 2u8
+	var hasIntensity = false
+	var hasClass = false
+	var points = List[Point3D].WithCapacity(count)
+
+	var i: I64 = 0
+	var cursor = start
+	for i < count {
+		let qx = ReadI32LE(data, cursor)
+		let qy = ReadI32LE(data, cursor + 4)
+		let qz = ReadI32LE(data, cursor + 8)
+		let intensityU16 = ReadU16LE(data, cursor + 12)
+		let cls = data[cursor + 15]
+
+		let x = qx as F64 * hdr.scaleX + hdr.offsetX
+		let y = qy as F64 * hdr.scaleY + hdr.offsetY
+		let z = qz as F64 * hdr.scaleZ + hdr.offsetZ
+		if !math.IsFinite(x) || !math.IsFinite(y) || !math.IsFinite(z) {
+			return .Err(PointCloudError.MalformedData("decoded LAS point coordinate is non-finite"))
+		}
+
+		var r = 0u8
+		var g = 0u8
+		var b = 0u8
+		if hasColor {
+			let r16 = ReadU16LE(data, cursor + 20)
+			let g16 = ReadU16LE(data, cursor + 22)
+			let b16 = ReadU16LE(data, cursor + 24)
+			r = (r16 >> 8u16) as U8
+			g = (g16 >> 8u16) as U8
+			b = (b16 >> 8u16) as U8
+		}
+		if intensityU16 != 0u16 {
+			hasIntensity = true
+		}
+		if cls != 0u8 {
+			hasClass = true
+		}
+
+		points.Push(Point3D{
+			x: x
+			y: y
+			z: z
+			intensity: intensityU16 as F32
+			r: r
+			g: g
+			b: b
+			nx: 0.0f32
+			ny: 0.0f32
+			nz: 0.0f32
+			classification: cls
+		})
+		cursor += stride
+		i += 1
+	}
+
+	.Ok(PointCloud{
+		points: points
+		hasColor: hasColor
+		hasNormals: false
+		hasIntensity: hasIntensity
+		hasClassification: hasClass
+	})
+}

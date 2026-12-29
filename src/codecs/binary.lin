@@ -1,0 +1,191 @@
+//! Shared binary little-endian and ASCII parsing utilities for point cloud codecs (`pointcloud.codecs`).
+
+import core.math
+import core.mem
+import pointcloud.types { PointCloudError }
+import std.strings
+
+/// Upper bound on decoded point counts to prevent crafted-header memory exhaustion.
+pub const MAX_DECODE_POINTS: I64 = 50000000
+
+/// Upper bound on text header size in bytes (1 MiB).
+pub const MAX_HEADER_BYTES: I64 = 1048576
+
+fun ReadU16LE(data: Slice[U8], off: I64) -> U16 {
+	(data[off] as U16) | ((data[off + 1] as U16) << 8u16)
+}
+
+fun ReadI16LE(data: Slice[U8], off: I64) -> I16 {
+	ReadU16LE(data, off) as I16
+}
+
+fun ReadU32LE(data: Slice[U8], off: I64) -> U32 {
+	(data[off] as U32) | ((data[off + 1] as U32) << 8u32) | ((data[off + 2] as U32) << 16u32) |
+		((data[off + 3] as U32) << 24u32)
+}
+
+fun ReadI32LE(data: Slice[U8], off: I64) -> I32 {
+	ReadU32LE(data, off) as I32
+}
+
+fun ReadU64LE(data: Slice[U8], off: I64) -> U64 {
+	(data[off] as U64) | ((data[off + 1] as U64) << 8u64) | ((data[off + 2] as U64) << 16u64) |
+		((data[off + 3] as U64) << 24u64) | ((data[off + 4] as U64) << 32u64) |
+		((data[off + 5] as U64) << 40u64) | ((data[off + 6] as U64) << 48u64) |
+		((data[off + 7] as U64) << 56u64)
+}
+
+fun ReadI64LE(data: Slice[U8], off: I64) -> I64 {
+	ReadU64LE(data, off) as I64
+}
+
+fun ReadF32LE(data: Slice[U8], off: I64) -> F32 {
+	let bits = ReadU32LE(data, off)
+	unsafe mem.BitCast[F32, U32](bits)
+}
+
+fun ReadF64LE(data: Slice[U8], off: I64) -> F64 {
+	let bits = ReadU64LE(data, off)
+	unsafe mem.BitCast[F64, U64](bits)
+}
+
+fun WriteU16LE(buf: List[U8], v: U16) {
+	buf.Push((v & 0xFFu16) as U8)
+	buf.Push(((v >> 8u16) & 0xFFu16) as U8)
+}
+
+fun WriteU32LE(buf: List[U8], v: U32) {
+	buf.Push((v & 0xFFu32) as U8)
+	buf.Push(((v >> 8u32) & 0xFFu32) as U8)
+	buf.Push(((v >> 16u32) & 0xFFu32) as U8)
+	buf.Push(((v >> 24u32) & 0xFFu32) as U8)
+}
+
+fun WriteI32LE(buf: List[U8], v: I32) {
+	WriteU32LE(buf, v as U32)
+}
+
+fun WriteU64LE(buf: List[U8], v: U64) {
+	buf.Push((v & 0xFFu64) as U8)
+	buf.Push(((v >> 8u64) & 0xFFu64) as U8)
+	buf.Push(((v >> 16u64) & 0xFFu64) as U8)
+	buf.Push(((v >> 24u64) & 0xFFu64) as U8)
+	buf.Push(((v >> 32u64) & 0xFFu64) as U8)
+	buf.Push(((v >> 40u64) & 0xFFu64) as U8)
+	buf.Push(((v >> 48u64) & 0xFFu64) as U8)
+	buf.Push(((v >> 56u64) & 0xFFu64) as U8)
+}
+
+fun WriteF32LE(buf: List[U8], v: F32) {
+	let bits = unsafe mem.BitCast[U32, F32](v)
+	WriteU32LE(buf, bits)
+}
+
+fun WriteF64LE(buf: List[U8], v: F64) {
+	let bits = unsafe mem.BitCast[U64, F64](v)
+	WriteU64LE(buf, bits)
+}
+
+fun AppendAscii(buf: List[U8], s: String) {
+	if s.Len() > 0 {
+		buf.AppendSlice(s.Bytes())
+	}
+}
+
+fun WriteFixedAscii(buf: List[U8], s: String, fixedLen: I64) {
+	let bytes = s.Bytes()
+	var i: I64 = 0
+	for i < fixedLen {
+		if i < bytes.Len() {
+			buf.Push(bytes[i])
+		} else {
+			buf.Push(0u8)
+		}
+		i += 1
+	}
+}
+
+/// Reads the next LF-terminated (or CRLF-terminated) line from `data` starting at `pos`.
+/// Returns `(lineString, nextPos)` or `.None` if `pos >= data.Len()`.
+fun NextLine(data: Slice[U8], pos: I64) -> ?struct(String, I64) {
+	let n = data.Len()
+	if pos >= n {
+		return .None
+	}
+	var end = pos
+	for end < n && data[end] != b'\n' {
+		end += 1
+	}
+	let nextPos = if end < n { end + 1 } else { n }
+	var lineEnd = end
+	if lineEnd > pos && data[lineEnd - 1] == b'\r' {
+		lineEnd -= 1
+	}
+	let line = String.FromBytes(data[pos..lineEnd])
+	.Some(.(line, nextPos))
+}
+
+/// Splits a line on ASCII spaces and tabs, omitting empty tokens.
+fun SplitWs(line: String) -> List[String] {
+	let n = line.Len()
+	var out = List[String].New()
+	var i: I64 = 0
+	for i < n {
+		for i < n && (line.ByteAt(i) == b' ' || line.ByteAt(i) == b'\t' || line.ByteAt(i) == b'\r') {
+			i += 1
+		}
+		if i >= n {
+			break
+		}
+		let start = i
+		for i < n && line.ByteAt(i) != b' ' && line.ByteAt(i) != b'\t' && line.ByteAt(i) != b'\r' {
+			i += 1
+		}
+		out.Push(line.Slice(start, i))
+	}
+	out
+}
+
+fun ParseFiniteF64(tok: String, fieldName: String) -> F64 ! PointCloudError {
+	match F64.Parse(tok) {
+		.Some(v) => {
+			if !math.IsFinite(v) {
+				return .Err(PointCloudError.MalformedData("non-finite float in field " + fieldName))
+			}
+			.Ok(v)
+		}
+		.None => .Err(PointCloudError.MalformedData("invalid float token in field " + fieldName))
+	}
+}
+
+fun ParseNonNegI64(tok: String, fieldName: String) -> I64 ! PointCloudError {
+	match I64.Parse(tok) {
+		.Some(v) => {
+			if v < 0 {
+				return .Err(PointCloudError.InvalidHeader("negative integer in field " + fieldName))
+			}
+			.Ok(v)
+		}
+		.None => .Err(PointCloudError.InvalidHeader("invalid integer in field " + fieldName))
+	}
+}
+
+fun ParseU8Checked(tok: String, fieldName: String) -> U8 ! PointCloudError {
+	match U8.Parse(tok) {
+		.Some(v) => .Ok(v)
+		.None => .Err(PointCloudError.MalformedData("invalid U8 value in field " + fieldName))
+	}
+}
+
+fun CheckedMulI64(a: I64, b: I64) -> ?I64 {
+	if a < 0 || b < 0 {
+		return .None
+	}
+	if a == 0 || b == 0 {
+		return .Some(0)
+	}
+	if a > I64.MAX / b {
+		return .None
+	}
+	.Some(a * b)
+}
