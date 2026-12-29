@@ -139,7 +139,13 @@ pub fun EncodePly(cloud: PointCloud, format: PlyFormat) -> List[U8] ! PointCloud
 		i += 1
 	}
 
-	var out = List[U8].WithCapacity(256 + n * 40)
+	let recordBytes = 24 + (if cloud.hasNormals { 12 } else { 0 }) + (if cloud.hasColor { 3 } else { 0 }) +
+		(if cloud.hasIntensity { 4 } else { 0 }) + (if cloud.hasClassification { 1 } else { 0 })
+	let estCap = match format {
+		.Ascii => 256 + n * 64
+		.BinaryLittleEndian => 320 + n * recordBytes
+	}
+	var out = List[U8].WithCapacity(estCap)
 	AppendAscii(out, "ply\n")
 	match format {
 		.Ascii => AppendAscii(out, "format ascii 1.0\n")
@@ -208,29 +214,48 @@ pub fun EncodePly(cloud: PointCloud, format: PlyFormat) -> List[U8] ! PointCloud
 			}
 		}
 		.BinaryLittleEndian => {
+			let pts = cloud.points
+			let hasNormals = cloud.hasNormals
+			let hasColor = cloud.hasColor
+			let hasIntensity = cloud.hasIntensity
+			let hasClassification = cloud.hasClassification
+			var chunk: Array[U8, 4096] = Array.Zero()
+			var cpos: I64 = 0
 			i = 0
 			for i < n {
-				let p = cloud.points[i]
-				WriteF64LE(out, p.x)
-				WriteF64LE(out, p.y)
-				WriteF64LE(out, p.z)
-				if cloud.hasNormals {
-					WriteF32LE(out, p.nx)
-					WriteF32LE(out, p.ny)
-					WriteF32LE(out, p.nz)
+				if cpos + recordBytes > 4096 {
+					out.AppendSlice(chunk[0..cpos])
+					cpos = 0
 				}
-				if cloud.hasColor {
-					out.Push(p.r)
-					out.Push(p.g)
-					out.Push(p.b)
+				let p = pts[i]
+				PutF64LE(var chunk, cpos, p.x)
+				PutF64LE(var chunk, cpos + 8, p.y)
+				PutF64LE(var chunk, cpos + 16, p.z)
+				cpos += 24
+				if hasNormals {
+					PutF32LE(var chunk, cpos, p.nx)
+					PutF32LE(var chunk, cpos + 4, p.ny)
+					PutF32LE(var chunk, cpos + 8, p.nz)
+					cpos += 12
 				}
-				if cloud.hasIntensity {
-					WriteF32LE(out, p.intensity)
+				if hasColor {
+					chunk[cpos] = p.r
+					chunk[cpos + 1] = p.g
+					chunk[cpos + 2] = p.b
+					cpos += 3
 				}
-				if cloud.hasClassification {
-					out.Push(p.classification)
+				if hasIntensity {
+					PutF32LE(var chunk, cpos, p.intensity)
+					cpos += 4
+				}
+				if hasClassification {
+					chunk[cpos] = p.classification
+					cpos += 1
 				}
 				i += 1
+			}
+			if cpos > 0 {
+				out.AppendSlice(chunk[0..cpos])
 			}
 		}
 	}
@@ -465,32 +490,129 @@ pub fun DecodePly(data: Slice[U8]) -> PointCloud ! PointCloudError {
 				return .Err(PointCloudError.MalformedData("PLY binary payload has trailing unexpected bytes"))
 			}
 			points = List[Point3D].WithCapacity(vertexCount)
-			var i: I64 = 0
-			var cursor = pos
-			for i < vertexCount {
-				var pt = Point3D.New(0.0, 0.0, 0.0)
-				var k: I64 = 0
-				for k < props.Len() {
-					let prop = props[k]
-					match prop.role {
-						.X => pt.x = try ReadPlyBinaryScalarAsF64(data, cursor, prop.scalarType)
-						.Y => pt.y = try ReadPlyBinaryScalarAsF64(data, cursor, prop.scalarType)
-						.Z => pt.z = try ReadPlyBinaryScalarAsF64(data, cursor, prop.scalarType)
-						.Nx => pt.nx = try ReadPlyBinaryScalarAsF64(data, cursor, prop.scalarType) as F32
-						.Ny => pt.ny = try ReadPlyBinaryScalarAsF64(data, cursor, prop.scalarType) as F32
-						.Nz => pt.nz = try ReadPlyBinaryScalarAsF64(data, cursor, prop.scalarType) as F32
-						.Red => pt.r = try ReadPlyBinaryScalarAsU8(data, cursor, prop.scalarType)
-						.Green => pt.g = try ReadPlyBinaryScalarAsU8(data, cursor, prop.scalarType)
-						.Blue => pt.b = try ReadPlyBinaryScalarAsU8(data, cursor, prop.scalarType)
-						.Intensity => pt.intensity = try ReadPlyBinaryScalarAsF64(data, cursor, prop.scalarType) as F32
-						.Classification => pt.classification = try ReadPlyBinaryScalarAsU8(data, cursor, prop.scalarType)
-						.Skip => {}
-					}
-					cursor += prop.byteSize
-					k += 1
+			// Check for standard contiguous F64 XYZ + optional F32 normals / U8 RGB / F32 intensity / U8 class layout
+			var isStdLayout = false
+			var stdHasNormals = false
+			var stdHasColor = false
+			var stdHasIntensity = false
+			var stdHasClass = false
+			if props.Len() >= 3 && props[0].role == .X && props[0].scalarType == .F64 &&
+					props[1].role == .Y && props[1].scalarType == .F64 && props[2].role == .Z &&
+					props[2].scalarType == .F64 {
+				var idx: I64 = 3
+				if idx + 2 < props.Len() && props[idx].role == .Nx &&
+						props[idx].scalarType == .F32 && props[idx + 1].role == .Ny &&
+						props[idx + 1].scalarType == .F32 && props[idx + 2].role == .Nz &&
+						props[idx + 2].scalarType == .F32 {
+					stdHasNormals = true
+					idx += 3
 				}
-				points.Push(pt)
-				i += 1
+				if idx + 2 < props.Len() && props[idx].role == .Red &&
+						props[idx].scalarType == .U8 && props[idx + 1].role == .Green &&
+						props[idx + 1].scalarType == .U8 && props[idx + 2].role == .Blue &&
+						props[idx + 2].scalarType == .U8 {
+					stdHasColor = true
+					idx += 3
+				}
+				if idx < props.Len() && props[idx].role == .Intensity && props[idx].scalarType == .F32 {
+					stdHasIntensity = true
+					idx += 1
+				}
+				if idx < props.Len() && props[idx].role == .Classification && props[idx].scalarType == .U8 {
+					stdHasClass = true
+					idx += 1
+				}
+				isStdLayout = idx == props.Len()
+			}
+
+			if isStdLayout {
+				var i: I64 = 0
+				var cursor = pos
+				for i < vertexCount {
+					let x = ReadF64LE(data, cursor)
+					let y = ReadF64LE(data, cursor + 8)
+					let z = ReadF64LE(data, cursor + 16)
+					if !math.IsFinite(x) || !math.IsFinite(y) || !math.IsFinite(z) {
+						return .Err(PointCloudError.MalformedData("non-finite floating-point value in PLY binary payload"))
+					}
+					var off = cursor + 24
+					var nx = 0.0f32
+					var ny = 0.0f32
+					var nz = 0.0f32
+					if stdHasNormals {
+						nx = ReadF32LE(data, off)
+						ny = ReadF32LE(data, off + 4)
+						nz = ReadF32LE(data, off + 8)
+						if !math.IsFinite(nx as F64) || !math.IsFinite(ny as F64) || !math.IsFinite(nz as F64) {
+							return .Err(PointCloudError.MalformedData("non-finite floating-point value in PLY binary payload"))
+						}
+						off += 12
+					}
+					var r = 0u8
+					var g = 0u8
+					var b = 0u8
+					if stdHasColor {
+						r = data[off]
+						g = data[off + 1]
+						b = data[off + 2]
+						off += 3
+					}
+					var intensity = 0.0f32
+					if stdHasIntensity {
+						intensity = ReadF32LE(data, off)
+						if !math.IsFinite(intensity as F64) {
+							return .Err(PointCloudError.MalformedData("non-finite floating-point value in PLY binary payload"))
+						}
+						off += 4
+					}
+					var cls = 0u8
+					if stdHasClass {
+						cls = data[off]
+					}
+					points.Push(Point3D{
+						x: x
+						y: y
+						z: z
+						intensity: intensity
+						r: r
+						g: g
+						b: b
+						nx: nx
+						ny: ny
+						nz: nz
+						classification: cls
+					})
+					cursor += stride
+					i += 1
+				}
+			} else {
+				var i: I64 = 0
+				var cursor = pos
+				for i < vertexCount {
+					var pt = Point3D.New(0.0, 0.0, 0.0)
+					var k: I64 = 0
+					for k < props.Len() {
+						let prop = props[k]
+						match prop.role {
+							.X => pt.x = try ReadPlyBinaryScalarAsF64(data, cursor, prop.scalarType)
+							.Y => pt.y = try ReadPlyBinaryScalarAsF64(data, cursor, prop.scalarType)
+							.Z => pt.z = try ReadPlyBinaryScalarAsF64(data, cursor, prop.scalarType)
+							.Nx => pt.nx = try ReadPlyBinaryScalarAsF64(data, cursor, prop.scalarType) as F32
+							.Ny => pt.ny = try ReadPlyBinaryScalarAsF64(data, cursor, prop.scalarType) as F32
+							.Nz => pt.nz = try ReadPlyBinaryScalarAsF64(data, cursor, prop.scalarType) as F32
+							.Red => pt.r = try ReadPlyBinaryScalarAsU8(data, cursor, prop.scalarType)
+							.Green => pt.g = try ReadPlyBinaryScalarAsU8(data, cursor, prop.scalarType)
+							.Blue => pt.b = try ReadPlyBinaryScalarAsU8(data, cursor, prop.scalarType)
+							.Intensity => pt.intensity = try ReadPlyBinaryScalarAsF64(data, cursor, prop.scalarType) as F32
+							.Classification => pt.classification = try ReadPlyBinaryScalarAsU8(data, cursor, prop.scalarType)
+							.Skip => {}
+						}
+						cursor += prop.byteSize
+						k += 1
+					}
+					points.Push(pt)
+					i += 1
+				}
 			}
 		}
 		.Ascii => {

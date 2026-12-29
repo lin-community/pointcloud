@@ -124,6 +124,8 @@ fun QuantizeLasCoord(val: F64, offset: F64, scale: F64) -> I32 ! PointCloudError
 	.Ok(scaled as I64 as I32)
 }
 
+@Inline
+@NoGC
 fun ClampIntensityU16(v: F32) -> U16 {
 	let f = v as F64
 	if !math.IsFinite(f) || f <= 0.0 {
@@ -189,54 +191,6 @@ pub fun EncodeLas(cloud: PointCloud, opts: LasEncodeOptions) -> List[U8] ! Point
 		return .Err(PointCloudError.Overflow("LAS 1.2 point count exceeds U32 maximum"))
 	}
 
-	var minX = 0.0
-	var minY = 0.0
-	var minZ = 0.0
-	var maxX = 0.0
-	var maxY = 0.0
-	var maxZ = 0.0
-	if n > 0 {
-		let p0 = cloud.points[0]
-		let qx0 = try QuantizeLasCoord(p0.x, opts.offsetX, opts.scaleX)
-		let qy0 = try QuantizeLasCoord(p0.y, opts.offsetY, opts.scaleY)
-		let qz0 = try QuantizeLasCoord(p0.z, opts.offsetZ, opts.scaleZ)
-		minX = qx0 as F64 * opts.scaleX + opts.offsetX
-		maxX = minX
-		minY = qy0 as F64 * opts.scaleY + opts.offsetY
-		maxY = minY
-		minZ = qz0 as F64 * opts.scaleZ + opts.offsetZ
-		maxZ = minZ
-		var i: I64 = 1
-		for i < n {
-			let p = cloud.points[i]
-			let qx = try QuantizeLasCoord(p.x, opts.offsetX, opts.scaleX)
-			let qy = try QuantizeLasCoord(p.y, opts.offsetY, opts.scaleY)
-			let qz = try QuantizeLasCoord(p.z, opts.offsetZ, opts.scaleZ)
-			let rx = qx as F64 * opts.scaleX + opts.offsetX
-			let ry = qy as F64 * opts.scaleY + opts.offsetY
-			let rz = qz as F64 * opts.scaleZ + opts.offsetZ
-			if rx < minX {
-				minX = rx
-			}
-			if rx > maxX {
-				maxX = rx
-			}
-			if ry < minY {
-				minY = ry
-			}
-			if ry > maxY {
-				maxY = ry
-			}
-			if rz < minZ {
-				minZ = rz
-			}
-			if rz > maxZ {
-				maxZ = rz
-			}
-			i += 1
-		}
-	}
-
 	let totalBytes = headerSize + n * recordLen
 	var out = List[U8].WithCapacity(totalBytes)
 
@@ -258,7 +212,7 @@ pub fun EncodeLas(cloud: PointCloud, opts: LasEncodeOptions) -> List[U8] ! Point
 	// 26..58: System Identifier (32 bytes)
 	WriteFixedAscii(out, "lin-pointcloud", 32)
 	// 58..90: Generating Software (32 bytes)
-	WriteFixedAscii(out, "lin-community/pointcloud 0.1.1", 32)
+	WriteFixedAscii(out, "lin-community/pointcloud 0.1.2", 32)
 	// 90..94: Creation Day of Year & Year
 	WriteU16LE(out, 1u16)
 	WriteU16LE(out, 2026u16)
@@ -289,13 +243,13 @@ pub fun EncodeLas(cloud: PointCloud, opts: LasEncodeOptions) -> List[U8] ! Point
 	WriteF64LE(out, opts.offsetX)
 	WriteF64LE(out, opts.offsetY)
 	WriteF64LE(out, opts.offsetZ)
-	// 179..227: Max/Min X, Y, Z
-	WriteF64LE(out, maxX)
-	WriteF64LE(out, minX)
-	WriteF64LE(out, maxY)
-	WriteF64LE(out, minY)
-	WriteF64LE(out, maxZ)
-	WriteF64LE(out, minZ)
+	// 179..227: Max/Min X, Y, Z (patched after single-pass point quantization)
+	WriteF64LE(out, 0.0)
+	WriteF64LE(out, 0.0)
+	WriteF64LE(out, 0.0)
+	WriteF64LE(out, 0.0)
+	WriteF64LE(out, 0.0)
+	WriteF64LE(out, 0.0)
 
 	if versionMinor == 4u8 {
 		// 227..235: Start of Waveform Data Packet Record
@@ -315,34 +269,89 @@ pub fun EncodeLas(cloud: PointCloud, opts: LasEncodeOptions) -> List[U8] ! Point
 		}
 	}
 
-	// Point Data Records
-	var i: I64 = 0
-	for i < n {
-		let p = cloud.points[i]
-		let qx = try QuantizeLasCoord(p.x, opts.offsetX, opts.scaleX)
-		let qy = try QuantizeLasCoord(p.y, opts.offsetY, opts.scaleY)
-		let qz = try QuantizeLasCoord(p.z, opts.offsetZ, opts.scaleZ)
-		WriteI32LE(out, qx)
-		WriteI32LE(out, qy)
-		WriteI32LE(out, qz)
-		WriteU16LE(out, ClampIntensityU16(p.intensity))
-		// Return Number = 1, Number of Returns = 1 -> 0b00_001_001 = 0x09
-		out.Push(0x09u8)
-		out.Push(p.classification)
-		// Scan Angle Rank = 0, User Data = 0, Point Source ID = 0
-		out.Push(0u8)
-		out.Push(0u8)
-		WriteU16LE(out, 0u16)
-		if recordFmt == 2u8 {
-			// Scale 8-bit RGB to 16-bit RGB via v * 257 for lossless >> 8 round-trip
-			let r16 = ((p.r as U16) << 8u16) | (p.r as U16)
-			let g16 = ((p.g as U16) << 8u16) | (p.g as U16)
-			let b16 = ((p.b as U16) << 8u16) | (p.b as U16)
-			WriteU16LE(out, r16)
-			WriteU16LE(out, g16)
-			WriteU16LE(out, b16)
+	// Single-pass point quantization + stack-buffered record emission + integer min/max tracking
+	if n > 0 {
+		let pts = cloud.points
+		let ox = opts.offsetX
+		let oy = opts.offsetY
+		let oz = opts.offsetZ
+		let sx = opts.scaleX
+		let sy = opts.scaleY
+		let sz = opts.scaleZ
+		let hasRgb = recordFmt == 2u8
+
+		var minQx: I32 = 2147483647i32
+		var maxQx: I32 = -2147483648i32
+		var minQy: I32 = 2147483647i32
+		var maxQy: I32 = -2147483648i32
+		var minQz: I32 = 2147483647i32
+		var maxQz: I32 = -2147483648i32
+
+		var chunk: Array[U8, 4096] = Array.Zero()
+		var cpos: I64 = 0
+
+		var i: I64 = 0
+		for i < n {
+			if cpos + recordLen > 4096 {
+				out.AppendSlice(chunk[0..cpos])
+				cpos = 0
+			}
+			let p = pts[i]
+			let qx = try QuantizeLasCoord(p.x, ox, sx)
+			let qy = try QuantizeLasCoord(p.y, oy, sy)
+			let qz = try QuantizeLasCoord(p.z, oz, sz)
+			if qx < minQx {
+				minQx = qx
+			}
+			if qx > maxQx {
+				maxQx = qx
+			}
+			if qy < minQy {
+				minQy = qy
+			}
+			if qy > maxQy {
+				maxQy = qy
+			}
+			if qz < minQz {
+				minQz = qz
+			}
+			if qz > maxQz {
+				maxQz = qz
+			}
+			PutI32LE(var chunk, cpos, qx)
+			PutI32LE(var chunk, cpos + 4, qy)
+			PutI32LE(var chunk, cpos + 8, qz)
+			PutU16LE(var chunk, cpos + 12, ClampIntensityU16(p.intensity))
+			// Return Number = 1, Number of Returns = 1 -> 0x09
+			chunk[cpos + 14] = 0x09u8
+			chunk[cpos + 15] = p.classification
+			chunk[cpos + 16] = 0u8
+			chunk[cpos + 17] = 0u8
+			chunk[cpos + 18] = 0u8
+			chunk[cpos + 19] = 0u8
+			if hasRgb {
+				// Scale 8-bit RGB to 16-bit RGB via v * 257 for lossless >> 8 round-trip
+				let r16 = ((p.r as U16) << 8u16) | (p.r as U16)
+				let g16 = ((p.g as U16) << 8u16) | (p.g as U16)
+				let b16 = ((p.b as U16) << 8u16) | (p.b as U16)
+				PutU16LE(var chunk, cpos + 20, r16)
+				PutU16LE(var chunk, cpos + 22, g16)
+				PutU16LE(var chunk, cpos + 24, b16)
+			}
+			cpos += recordLen
+			i += 1
 		}
-		i += 1
+		if cpos > 0 {
+			out.AppendSlice(chunk[0..cpos])
+		}
+
+		// Patch exact quantized Max/Min X, Y, Z into header offsets 179..227
+		SetF64LE(out, 179, maxQx as F64 * sx + ox)
+		SetF64LE(out, 187, minQx as F64 * sx + ox)
+		SetF64LE(out, 195, maxQy as F64 * sy + oy)
+		SetF64LE(out, 203, minQy as F64 * sy + oy)
+		SetF64LE(out, 211, maxQz as F64 * sz + oz)
+		SetF64LE(out, 219, minQz as F64 * sz + oz)
 	}
 
 	.Ok(out)
@@ -488,6 +497,12 @@ pub fun DecodeLas(data: Slice[U8]) -> PointCloud ! PointCloudError {
 	}
 
 	let hasColor = hdr.pointDataRecordFormat == 2u8
+	let scaleX = hdr.scaleX
+	let scaleY = hdr.scaleY
+	let scaleZ = hdr.scaleZ
+	let offsetX = hdr.offsetX
+	let offsetY = hdr.offsetY
+	let offsetZ = hdr.offsetZ
 	var hasIntensity = false
 	var hasClass = false
 	var points = List[Point3D].WithCapacity(count)
@@ -501,9 +516,9 @@ pub fun DecodeLas(data: Slice[U8]) -> PointCloud ! PointCloudError {
 		let intensityU16 = ReadU16LE(data, cursor + 12)
 		let cls = data[cursor + 15]
 
-		let x = qx as F64 * hdr.scaleX + hdr.offsetX
-		let y = qy as F64 * hdr.scaleY + hdr.offsetY
-		let z = qz as F64 * hdr.scaleZ + hdr.offsetZ
+		let x = qx as F64 * scaleX + offsetX
+		let y = qy as F64 * scaleY + offsetY
+		let z = qz as F64 * scaleZ + offsetZ
 		if !math.IsFinite(x) || !math.IsFinite(y) || !math.IsFinite(z) {
 			return .Err(PointCloudError.MalformedData("decoded LAS point coordinate is non-finite"))
 		}
@@ -512,12 +527,9 @@ pub fun DecodeLas(data: Slice[U8]) -> PointCloud ! PointCloudError {
 		var g = 0u8
 		var b = 0u8
 		if hasColor {
-			let r16 = ReadU16LE(data, cursor + 20)
-			let g16 = ReadU16LE(data, cursor + 22)
-			let b16 = ReadU16LE(data, cursor + 24)
-			r = (r16 >> 8u16) as U8
-			g = (g16 >> 8u16) as U8
-			b = (b16 >> 8u16) as U8
+			r = data[cursor + 21]
+			g = data[cursor + 23]
+			b = data[cursor + 25]
 		}
 		if intensityU16 != 0u16 {
 			hasIntensity = true

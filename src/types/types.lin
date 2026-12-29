@@ -97,36 +97,50 @@ pub struct Vec3 {
 
 def Vec3 {
 	/// Creates a `Vec3` from Cartesian components.
+	@Inline
+	@NoGC
 	pub fun New(x: F64, y: F64, z: F64) -> Vec3 {
 		Vec3{ x: x; y: y; z: z }
 	}
 
 	/// Returns the zero vector `(0, 0, 0)`.
+	@Inline
+	@NoGC
 	pub fun Zero() -> Vec3 {
 		Vec3{ x: 0.0; y: 0.0; z: 0.0 }
 	}
 
 	/// Returns component-wise vector sum `self + other`.
+	@Inline
+	@NoGC
 	pub fun Add(self, other: Vec3) -> Vec3 {
 		Vec3{ x: self.x + other.x; y: self.y + other.y; z: self.z + other.z }
 	}
 
 	/// Returns component-wise vector difference `self - other`.
+	@Inline
+	@NoGC
 	pub fun Sub(self, other: Vec3) -> Vec3 {
 		Vec3{ x: self.x - other.x; y: self.y - other.y; z: self.z - other.z }
 	}
 
 	/// Scales this vector by scalar `s`.
+	@Inline
+	@NoGC
 	pub fun Scale(self, s: F64) -> Vec3 {
 		Vec3{ x: self.x * s; y: self.y * s; z: self.z * s }
 	}
 
 	/// Computes the Euclidean dot product `self · other`.
+	@Inline
+	@NoGC
 	pub fun Dot(self, other: Vec3) -> F64 {
 		self.x * other.x + self.y * other.y + self.z * other.z
 	}
 
 	/// Computes the 3D cross product `self × other`.
+	@Inline
+	@NoGC
 	pub fun Cross(self, other: Vec3) -> Vec3 {
 		Vec3{
 			x: self.y * other.z - self.z * other.y
@@ -136,16 +150,22 @@ def Vec3 {
 	}
 
 	/// Returns the squared Euclidean length `||self||^2`.
+	@Inline
+	@NoGC
 	pub fun LenSq(self) -> F64 {
 		self.x * self.x + self.y * self.y + self.z * self.z
 	}
 
 	/// Returns the Euclidean length `||self||`.
+	@Inline
+	@NoGC
 	pub fun Len(self) -> F64 {
 		math.Sqrt(self.LenSq())
 	}
 
 	/// Returns a unit-length vector in the same direction, or `.None` if near-zero length.
+	@Inline
+	@NoGC
 	pub fun Normalize(self) -> ?Vec3 {
 		let len = self.Len()
 		if !math.IsFinite(len) || len <= 1e-15 {
@@ -156,6 +176,8 @@ def Vec3 {
 	}
 
 	/// Returns squared Euclidean distance between `self` and `other`.
+	@Inline
+	@NoGC
 	pub fun DistSq(self, other: Vec3) -> F64 {
 		let dx = self.x - other.x
 		let dy = self.y - other.y
@@ -164,16 +186,22 @@ def Vec3 {
 	}
 
 	/// Returns Euclidean distance between `self` and `other`.
+	@Inline
+	@NoGC
 	pub fun Dist(self, other: Vec3) -> F64 {
 		math.Sqrt(self.DistSq(other))
 	}
 
 	/// Returns `true` when all components are finite IEEE-754 numbers.
+	@Inline
+	@NoGC
 	pub fun IsFinite(self) -> Bool {
 		math.IsFinite(self.x) && math.IsFinite(self.y) && math.IsFinite(self.z)
 	}
 
 	/// Returns `true` if each component differs by at most `eps`.
+	@Inline
+	@NoGC
 	pub fun ApproxEq(self, other: Vec3, eps: F64) -> Bool {
 		math.Abs(self.x - other.x) <= eps && math.Abs(self.y - other.y) <= eps && math.Abs(self.z - other.z) <= eps
 	}
@@ -418,16 +446,22 @@ def Point3D {
 	}
 
 	/// Returns the 3D position as a `Vec3`.
+	@Inline
+	@NoGC
 	pub fun Position(self) -> Vec3 {
 		Vec3{ x: self.x; y: self.y; z: self.z }
 	}
 
 	/// Returns the point normal as a `Vec3`.
+	@Inline
+	@NoGC
 	pub fun Normal(self) -> Vec3 {
 		Vec3{ x: self.nx as F64; y: self.ny as F64; z: self.nz as F64 }
 	}
 
 	/// Returns squared Euclidean distance to `other`.
+	@Inline
+	@NoGC
 	pub fun DistSq(self, other: Point3D) -> F64 {
 		let dx = self.x - other.x
 		let dy = self.y - other.y
@@ -436,11 +470,15 @@ def Point3D {
 	}
 
 	/// Returns Euclidean distance to `other`.
+	@Inline
+	@NoGC
 	pub fun Dist(self, other: Point3D) -> F64 {
 		math.Sqrt(self.DistSq(other))
 	}
 
 	/// Returns `true` when position coordinates are finite.
+	@Inline
+	@NoGC
 	pub fun IsFinite(self) -> Bool {
 		math.IsFinite(self.x) && math.IsFinite(self.y) && math.IsFinite(self.z)
 	}
@@ -458,6 +496,8 @@ pub struct Aabb3D {
 
 def Aabb3D {
 	/// Creates an AABB from explicit min/max corner coordinates.
+	@Inline
+	@NoGC
 	pub fun New(minX: F64, minY: F64, minZ: F64, maxX: F64, maxY: F64, maxZ: F64) -> Aabb3D {
 		Aabb3D{
 			minX: minX
@@ -470,6 +510,8 @@ def Aabb3D {
 	}
 
 	/// Creates a degenerate AABB containing a single point.
+	@Inline
+	@NoGC
 	pub fun FromPoint(p: Vec3) -> Aabb3D {
 		Aabb3D{
 			minX: p.x
@@ -482,6 +524,8 @@ def Aabb3D {
 	}
 
 	/// Creates an AABB from center and non-negative half-extents.
+	@Inline
+	@NoGC
 	pub fun FromCenterHalfExtents(center: Vec3, halfExtents: Vec3) -> Aabb3D {
 		let hx = math.Abs(halfExtents.x)
 		let hy = math.Abs(halfExtents.y)
@@ -497,6 +541,8 @@ def Aabb3D {
 	}
 
 	/// Returns `true` when all bounds are finite and `min <= max` along every axis.
+	@Inline
+	@NoGC
 	pub fun IsValid(self) -> Bool {
 		math.IsFinite(self.minX) && math.IsFinite(self.minY) && math.IsFinite(self.minZ) &&
 			math.IsFinite(self.maxX) && math.IsFinite(self.maxY) && math.IsFinite(self.maxZ) &&
@@ -504,18 +550,24 @@ def Aabb3D {
 	}
 
 	/// Returns `true` if `p` lies inside (inclusive) this bounding box.
+	@Inline
+	@NoGC
 	pub fun Contains(self, p: Vec3) -> Bool {
 		p.x >= self.minX && p.x <= self.maxX && p.y >= self.minY && p.y <= self.maxY &&
 			p.z >= self.minZ && p.z <= self.maxZ
 	}
 
 	/// Returns `true` if `self` overlaps `other` (inclusive on boundaries).
+	@Inline
+	@NoGC
 	pub fun Intersects(self, other: Aabb3D) -> Bool {
 		self.minX <= other.maxX && self.maxX >= other.minX && self.minY <= other.maxY &&
 			self.maxY >= other.minY && self.minZ <= other.maxZ && self.maxZ >= other.minZ
 	}
 
 	/// Returns a new AABB expanded to enclose point `p`.
+	@Inline
+	@NoGC
 	pub fun ExpandPoint(self, p: Vec3) -> Aabb3D {
 		Aabb3D{
 			minX: if p.x < self.minX { p.x } else { self.minX }
@@ -528,6 +580,8 @@ def Aabb3D {
 	}
 
 	/// Returns a new AABB enclosing both `self` and `other`.
+	@Inline
+	@NoGC
 	pub fun Union(self, other: Aabb3D) -> Aabb3D {
 		Aabb3D{
 			minX: if other.minX < self.minX {
@@ -564,6 +618,8 @@ def Aabb3D {
 	}
 
 	/// Returns the geometric center of the bounding box.
+	@Inline
+	@NoGC
 	pub fun Center(self) -> Vec3 {
 		Vec3{
 			x: 0.5 * (self.minX + self.maxX)
@@ -573,6 +629,8 @@ def Aabb3D {
 	}
 
 	/// Returns the side lengths `(maxX - minX, maxY - minY, maxZ - minZ)`.
+	@Inline
+	@NoGC
 	pub fun Size(self) -> Vec3 {
 		Vec3{
 			x: self.maxX - self.minX
@@ -582,6 +640,8 @@ def Aabb3D {
 	}
 
 	/// Returns the half-extents `Size() * 0.5`.
+	@Inline
+	@NoGC
 	pub fun HalfExtents(self) -> Vec3 {
 		Vec3{
 			x: 0.5 * (self.maxX - self.minX)
@@ -591,6 +651,8 @@ def Aabb3D {
 	}
 
 	/// Returns the volume of the bounding box (`0.0` if degenerate).
+	@Inline
+	@NoGC
 	pub fun Volume(self) -> F64 {
 		let sx = self.maxX - self.minX
 		let sy = self.maxY - self.minY
@@ -602,6 +664,8 @@ def Aabb3D {
 	}
 
 	/// Returns the minimum squared Euclidean distance from point `p` to this AABB (`0.0` if inside).
+	@Inline
+	@NoGC
 	pub fun DistSqToPoint(self, p: Vec3) -> F64 {
 		var dx = 0.0
 		if p.x < self.minX {

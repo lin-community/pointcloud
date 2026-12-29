@@ -1,7 +1,6 @@
 //! Shared binary little-endian and ASCII parsing utilities for point cloud codecs (`pointcloud.codecs`).
 
 import core.math
-import core.mem
 import pointcloud.types { PointCloudError }
 import std.strings
 
@@ -11,23 +10,33 @@ pub const MAX_DECODE_POINTS: I64 = 50000000
 /// Upper bound on text header size in bytes (1 MiB).
 pub const MAX_HEADER_BYTES: I64 = 1048576
 
+@Inline
+@NoGC
 fun ReadU16LE(data: Slice[U8], off: I64) -> U16 {
 	(data[off] as U16) | ((data[off + 1] as U16) << 8u16)
 }
 
+@Inline
+@NoGC
 fun ReadI16LE(data: Slice[U8], off: I64) -> I16 {
 	ReadU16LE(data, off) as I16
 }
 
+@Inline
+@NoGC
 fun ReadU32LE(data: Slice[U8], off: I64) -> U32 {
 	(data[off] as U32) | ((data[off + 1] as U32) << 8u32) | ((data[off + 2] as U32) << 16u32) |
 		((data[off + 3] as U32) << 24u32)
 }
 
+@Inline
+@NoGC
 fun ReadI32LE(data: Slice[U8], off: I64) -> I32 {
 	ReadU32LE(data, off) as I32
 }
 
+@Inline
+@NoGC
 fun ReadU64LE(data: Slice[U8], off: I64) -> U64 {
 	(data[off] as U64) | ((data[off + 1] as U64) << 8u64) | ((data[off + 2] as U64) << 16u64) |
 		((data[off + 3] as U64) << 24u64) | ((data[off + 4] as U64) << 32u64) |
@@ -35,27 +44,31 @@ fun ReadU64LE(data: Slice[U8], off: I64) -> U64 {
 		((data[off + 7] as U64) << 56u64)
 }
 
+@Inline
+@NoGC
 fun ReadI64LE(data: Slice[U8], off: I64) -> I64 {
 	ReadU64LE(data, off) as I64
 }
 
+@Inline
+@NoGC
 fun ReadF32LE(data: Slice[U8], off: I64) -> F32 {
-	let bits = ReadU32LE(data, off)
-	// SAFETY: `F32` and `U32` are both 4-byte POD primitives; all IEEE-754 bit patterns are valid.
-	unsafe mem.BitCast[F32, U32](bits)
+	F32.FromBits(ReadU32LE(data, off))
 }
 
+@Inline
+@NoGC
 fun ReadF64LE(data: Slice[U8], off: I64) -> F64 {
-	let bits = ReadU64LE(data, off)
-	// SAFETY: `F64` and `U64` are both 8-byte POD primitives; all IEEE-754 bit patterns are valid.
-	unsafe mem.BitCast[F64, U64](bits)
+	F64.FromBits(ReadU64LE(data, off))
 }
 
+@Inline
 fun WriteU16LE(buf: List[U8], v: U16) {
 	buf.Push((v & 0xFFu16) as U8)
 	buf.Push(((v >> 8u16) & 0xFFu16) as U8)
 }
 
+@Inline
 fun WriteU32LE(buf: List[U8], v: U32) {
 	buf.Push((v & 0xFFu32) as U8)
 	buf.Push(((v >> 8u32) & 0xFFu32) as U8)
@@ -63,10 +76,12 @@ fun WriteU32LE(buf: List[U8], v: U32) {
 	buf.Push(((v >> 24u32) & 0xFFu32) as U8)
 }
 
+@Inline
 fun WriteI32LE(buf: List[U8], v: I32) {
 	WriteU32LE(buf, v as U32)
 }
 
+@Inline
 fun WriteU64LE(buf: List[U8], v: U64) {
 	buf.Push((v & 0xFFu64) as U8)
 	buf.Push(((v >> 8u64) & 0xFFu64) as U8)
@@ -78,16 +93,70 @@ fun WriteU64LE(buf: List[U8], v: U64) {
 	buf.Push(((v >> 56u64) & 0xFFu64) as U8)
 }
 
+@Inline
 fun WriteF32LE(buf: List[U8], v: F32) {
-	// SAFETY: `U32` and `F32` are both 4-byte POD primitives; bit-reinterpretation is always valid.
-	let bits = unsafe mem.BitCast[U32, F32](v)
-	WriteU32LE(buf, bits)
+	WriteU32LE(buf, v.ToBits())
 }
 
+@Inline
 fun WriteF64LE(buf: List[U8], v: F64) {
-	// SAFETY: `U64` and `F64` are both 8-byte POD primitives; bit-reinterpretation is always valid.
-	let bits = unsafe mem.BitCast[U64, F64](v)
-	WriteU64LE(buf, bits)
+	WriteU64LE(buf, v.ToBits())
+}
+
+@Inline
+@NoGC
+fun SetF64LE(buf: List[U8], off: I64, v: F64) {
+	let bits = v.ToBits()
+	buf.Set(off, (bits & 0xFFu64) as U8)
+	buf.Set(off + 1, ((bits >> 8u64) & 0xFFu64) as U8)
+	buf.Set(off + 2, ((bits >> 16u64) & 0xFFu64) as U8)
+	buf.Set(off + 3, ((bits >> 24u64) & 0xFFu64) as U8)
+	buf.Set(off + 4, ((bits >> 32u64) & 0xFFu64) as U8)
+	buf.Set(off + 5, ((bits >> 40u64) & 0xFFu64) as U8)
+	buf.Set(off + 6, ((bits >> 48u64) & 0xFFu64) as U8)
+	buf.Set(off + 7, ((bits >> 56u64) & 0xFFu64) as U8)
+}
+
+@Inline
+@NoGC
+fun PutU16LE(var rec: Array[U8, 4096], off: I64, v: U16) {
+	rec[off] = (v & 0xFFu16) as U8
+	rec[off + 1] = ((v >> 8u16) & 0xFFu16) as U8
+}
+
+@Inline
+@NoGC
+fun PutU32LE(var rec: Array[U8, 4096], off: I64, v: U32) {
+	rec[off] = (v & 0xFFu32) as U8
+	rec[off + 1] = ((v >> 8u32) & 0xFFu32) as U8
+	rec[off + 2] = ((v >> 16u32) & 0xFFu32) as U8
+	rec[off + 3] = ((v >> 24u32) & 0xFFu32) as U8
+}
+
+@Inline
+@NoGC
+fun PutI32LE(var rec: Array[U8, 4096], off: I64, v: I32) {
+	PutU32LE(var rec, off, v as U32)
+}
+
+@Inline
+@NoGC
+fun PutF32LE(var rec: Array[U8, 4096], off: I64, v: F32) {
+	PutU32LE(var rec, off, v.ToBits())
+}
+
+@Inline
+@NoGC
+fun PutF64LE(var rec: Array[U8, 4096], off: I64, v: F64) {
+	let bits = v.ToBits()
+	rec[off] = (bits & 0xFFu64) as U8
+	rec[off + 1] = ((bits >> 8u64) & 0xFFu64) as U8
+	rec[off + 2] = ((bits >> 16u64) & 0xFFu64) as U8
+	rec[off + 3] = ((bits >> 24u64) & 0xFFu64) as U8
+	rec[off + 4] = ((bits >> 32u64) & 0xFFu64) as U8
+	rec[off + 5] = ((bits >> 40u64) & 0xFFu64) as U8
+	rec[off + 6] = ((bits >> 48u64) & 0xFFu64) as U8
+	rec[off + 7] = ((bits >> 56u64) & 0xFFu64) as U8
 }
 
 fun AppendAscii(buf: List[U8], s: String) {

@@ -237,3 +237,145 @@ fun TestSpatialQueryNaNAndBoundarySemantics(t: ^testing.Test) {
 	t.Equal(nanOct.QueryBox(unitBox).Len(), 0)
 	t.Equal(nanOct.QueryRadius(Vec3.Zero(), 10.0).Len(), 0)
 }
+
+@Test
+fun TestOptimizedFastAndFallbackPathsParity(t: ^testing.Test) {
+	// 1. VoxelDownsample extreme-coordinate fallback (> 524288) + majority tie-breaking (smallest U8 wins)
+	var farCloud = PointCloud.New()
+	farCloud.hasColor = true
+	farCloud.hasClassification = true
+	farCloud.Push(Point3D.Full(1000000.1, 0.2, 0.3, 0.0f32, 10u8, 20u8, 30u8, 0.0f32, 0.0f32, 0.0f32, 9u8))
+	farCloud.Push(Point3D.Full(1000000.9, 0.4, 0.5, 0.0f32, 30u8, 40u8, 50u8, 0.0f32, 0.0f32, 0.0f32, 4u8))
+	farCloud.Push(Point3D.Full(1000000.5, 0.6, 0.7, 0.0f32, 20u8, 30u8, 40u8, 0.0f32, 0.0f32, 0.0f32, 9u8))
+	farCloud.Push(Point3D.Full(1000000.5, 0.8, 0.5, 0.0f32, 20u8, 30u8, 40u8, 0.0f32, 0.0f32, 0.0f32, 4u8))
+	let dsFar = t.AssertOk(VoxelDownsample(farCloud, 1.0))
+	t.Equal(dsFar.Len(), 1)
+	t.Equal(dsFar.points[0].classification, 4u8)
+
+	// Same tie-breaking on packed fast path
+	var nearCloud = PointCloud.New()
+	nearCloud.hasClassification = true
+	nearCloud.Push(Point3D.Full(0.1, 0.2, 0.3, 0.0f32, 0u8, 0u8, 0u8, 0.0f32, 0.0f32, 0.0f32, 11u8))
+	nearCloud.Push(Point3D.Full(0.2, 0.3, 0.4, 0.0f32, 0u8, 0u8, 0u8, 0.0f32, 0.0f32, 0.0f32, 3u8))
+	nearCloud.Push(Point3D.Full(0.3, 0.4, 0.5, 0.0f32, 0u8, 0u8, 0u8, 0.0f32, 0.0f32, 0.0f32, 11u8))
+	nearCloud.Push(Point3D.Full(0.4, 0.5, 0.6, 0.0f32, 0u8, 0u8, 0u8, 0.0f32, 0.0f32, 0.0f32, 3u8))
+	let dsNear = t.AssertOk(VoxelDownsample(nearCloud, 1.0))
+	t.Equal(dsNear.Len(), 1)
+	t.Equal(dsNear.points[0].classification, 3u8)
+
+	// 2. SOR and EstimateNormals k > 64 fallback path on 80-point planar cloud + 2 spikes
+	var bigPlane = PointCloud.New()
+	var ix: I64 = 0
+	for ix < 8 {
+		var iy: I64 = 0
+		for iy < 10 {
+			bigPlane.Push(Point3D.New(ix as F64 * 0.5, iy as F64 * 0.5, 3.0))
+			iy += 1
+		}
+		ix += 1
+	}
+	bigPlane.Push(Point3D.New(80.0, 80.0, 80.0))
+	bigPlane.Push(Point3D.New(-80.0, -80.0, -80.0))
+
+	let sorBig = t.AssertOk(StatisticalOutlierRemoval(bigPlane, 68, 1.5))
+	t.Equal(sorBig.Len(), 80)
+
+	let normBig = t.AssertOk(EstimateNormals(sorBig, 68))
+	t.Equal(normBig.Len(), 80)
+	t.Assert(normBig.points[0].Normal().ApproxEq(Vec3.New(0.0, 0.0, 1.0), 1e-5))
+
+	// 3. KdTree3D large-k (k=70 > 64) matches sorted ascending distSq order
+	let kd = KdTree3D.Build(sorBig)
+	let hits70 = kd.NearestK(Vec3.New(1.0, 1.0, 3.0), 70)
+	t.Equal(hits70.Len(), 70)
+	var i: I64 = 1
+	for i < hits70.Len() {
+		let prev = hits70[i - 1]
+		let cur = hits70[i]
+		t.Assert(prev.distSq < cur.distSq || (prev.distSq == cur.distSq && prev.index < cur.index))
+		i += 1
+	}
+}
+
+@Test
+@When(BuildTarget.HAS_THREADS)
+fun TestConcurrentSpatialQueriesAndCodecRoundTripsRace(t: ^testing.Test) {
+	var cloud = PointCloud.WithCapacity(256)
+	cloud.hasColor = true
+	cloud.hasNormals = true
+	cloud.hasIntensity = true
+	cloud.hasClassification = true
+	var i: I64 = 0
+	for i < 256 {
+		let x = (i % 16) as F64 * 0.5
+		let y = (i / 16) as F64 * 0.5
+		let z = 0.1 * x - 0.05 * y + 1.0
+		cloud.Push(Point3D.Full(
+			x,
+			y,
+			z,
+			(i % 200) as F32,
+			(i % 255) as U8,
+			(i * 3 % 255) as U8,
+			(i * 7 % 255) as U8,
+			0.0f32,
+			0.0f32,
+			1.0f32,
+			(i % 4 + 1) as U8,
+		))
+		i += 1
+	}
+
+	let kd = KdTree3D.Build(cloud)
+	let oct = Octree.BuildDefault(cloud)
+	let plyBytes = t.AssertOk(EncodePly(cloud, .BinaryLittleEndian))
+	let pcdBytes = t.AssertOk(EncodePcd(cloud, .Binary))
+	let lasBytes = t.AssertOk(EncodeLasDefault(cloud))
+
+	let h1 = spawn {
+		var ok = true
+		var k: I64 = 0
+		for k < 32 {
+			let q = Vec3.New((k % 8) as F64, (k / 8) as F64, 1.0)
+			if kd.Nearest(q).IsNone() || kd.NearestK(q, 8).Len() != 8 {
+				ok = false
+			}
+			let rKd = kd.RadiusSearch(q, 1.25)
+			let rOct = oct.QueryRadius(q, 1.25)
+			if rKd.Len() != rOct.Len() {
+				ok = false
+			}
+			k += 1
+		}
+		ok
+	}
+	let h2 = spawn {
+		var ok = true
+		var k: I64 = 0
+		for k < 8 {
+			match DecodePly(plyBytes.AsSlice()) {
+				.Ok(c) => if c.Len() != 256 {
+					ok = false
+				}
+				.Err(_) => ok = false
+			}
+			match DecodePcd(pcdBytes.AsSlice()) {
+				.Ok(c) => if c.Len() != 256 {
+					ok = false
+				}
+				.Err(_) => ok = false
+			}
+			match DecodeLas(lasBytes.AsSlice()) {
+				.Ok(c) => if c.Len() != 256 {
+					ok = false
+				}
+				.Err(_) => ok = false
+			}
+			k += 1
+		}
+		ok
+	}
+
+	t.Assert(h1.Join())
+	t.Assert(h2.Join())
+}

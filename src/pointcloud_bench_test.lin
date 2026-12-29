@@ -1,0 +1,254 @@
+//! Benchmarks for `pointcloud` spatial indices, processing algorithms, and binary codecs.
+
+@file:When(BuildTarget.IS_TEST)
+
+import core.math
+import std.testing
+
+fun MakeBenchCloud(n: I64, withAttrs: Bool) -> PointCloud {
+	var cloud = PointCloud.WithCapacity(n)
+	cloud.hasColor = withAttrs
+	cloud.hasNormals = withAttrs
+	cloud.hasIntensity = withAttrs
+	cloud.hasClassification = withAttrs
+	var state: U64 = 0x9E3779B97F4A7C15u64
+	var i: I64 = 0
+	for i < n {
+		state = state * 6364136223846793005u64 + 1442695040888963407u64
+		let ux = (state >> 33u64) as F64 / 2147483648.0
+		state = state * 6364136223846793005u64 + 1442695040888963407u64
+		let uy = (state >> 33u64) as F64 / 2147483648.0
+		state = state * 6364136223846793005u64 + 1442695040888963407u64
+		let uz = (state >> 33u64) as F64 / 2147483648.0
+		let x = ux * 20.0 - 10.0
+		let y = uy * 20.0 - 10.0
+		let z = uz * 20.0 - 10.0
+		if withAttrs {
+			let r = (i * 17 % 256) as U8
+			let g = (i * 31 % 256) as U8
+			let b = (i * 53 % 256) as U8
+			let cls = (i % 5 + 1) as U8
+			cloud.Push(Point3D.Full(x, y, z, (i % 1000) as F32, r, g, b, 0.0f32, 0.0f32, 1.0f32, cls))
+		} else {
+			cloud.Push(Point3D.New(x, y, z))
+		}
+		i += 1
+	}
+	cloud
+}
+
+fun MakeBenchPlaneCloud(nInliers: I64, nOutliers: I64) -> PointCloud {
+	var cloud = PointCloud.WithCapacity(nInliers + nOutliers)
+	var state: U64 = 0xD1B54A32D192ED03u64
+	var i: I64 = 0
+	for i < nInliers {
+		state = state * 6364136223846793005u64 + 1442695040888963407u64
+		let ux = (state >> 33u64) as F64 / 2147483648.0
+		state = state * 6364136223846793005u64 + 1442695040888963407u64
+		let uy = (state >> 33u64) as F64 / 2147483648.0
+		state = state * 6364136223846793005u64 + 1442695040888963407u64
+		let noise = ((state >> 33u64) as F64 / 2147483648.0 - 0.5) * 0.01
+		let x = ux * 20.0 - 10.0
+		let y = uy * 20.0 - 10.0
+		let z = 0.25 * x - 0.15 * y + 1.5 + noise
+		cloud.Push(Point3D.New(x, y, z))
+		i += 1
+	}
+	var j: I64 = 0
+	for j < nOutliers {
+		state = state * 6364136223846793005u64 + 1442695040888963407u64
+		let ux = (state >> 33u64) as F64 / 2147483648.0
+		state = state * 6364136223846793005u64 + 1442695040888963407u64
+		let uy = (state >> 33u64) as F64 / 2147483648.0
+		state = state * 6364136223846793005u64 + 1442695040888963407u64
+		let uz = (state >> 33u64) as F64 / 2147483648.0
+		cloud.Push(Point3D.New(ux * 20.0 - 10.0, uy * 20.0 - 10.0, uz * 20.0 - 10.0))
+		j += 1
+	}
+	cloud
+}
+
+fun MakeBenchQueries(count: I64) -> List[Vec3] {
+	let qs = List[Vec3].WithCapacity(count)
+	var i: I64 = 0
+	for i < count {
+		let fi = i as F64
+		qs.Push(Vec3.New(math.Sin(fi * 1.37) * 8.5, math.Cos(fi * 2.13) * 8.5, math.Sin(fi * 0.71 + 0.5) * 8.5))
+		i += 1
+	}
+	qs
+}
+
+@Bench
+fun BenchKdTreeBuild4000(b: ^testing.Bench) {
+	let cloud = MakeBenchCloud(4000, false)
+	b.Iter { =>
+		let tree = KdTree3D.Build(cloud)
+		b.Keep(tree.Len())
+	}
+}
+
+@Bench
+fun BenchKdTreeNearest64(b: ^testing.Bench) {
+	let cloud = MakeBenchCloud(4000, false)
+	let tree = KdTree3D.Build(cloud)
+	let queries = MakeBenchQueries(64)
+	b.Iter { =>
+		var acc: I64 = 0
+		var i: I64 = 0
+		for i < queries.Len() {
+			match tree.Nearest(queries[i]) {
+				.Some(r) => acc += r.index
+				.None => {}
+			}
+			i += 1
+		}
+		b.Keep(acc)
+	}
+}
+
+@Bench
+fun BenchKdTreeNearestK12_64(b: ^testing.Bench) {
+	let cloud = MakeBenchCloud(4000, false)
+	let tree = KdTree3D.Build(cloud)
+	let queries = MakeBenchQueries(64)
+	b.Iter { =>
+		var acc: I64 = 0
+		var i: I64 = 0
+		for i < queries.Len() {
+			let hits = tree.NearestK(queries[i], 12)
+			acc += hits.Len()
+			i += 1
+		}
+		b.Keep(acc)
+	}
+}
+
+@Bench
+fun BenchKdTreeRadius64(b: ^testing.Bench) {
+	let cloud = MakeBenchCloud(4000, false)
+	let tree = KdTree3D.Build(cloud)
+	let queries = MakeBenchQueries(64)
+	b.Iter { =>
+		var acc: I64 = 0
+		var i: I64 = 0
+		for i < queries.Len() {
+			let hits = tree.RadiusSearch(queries[i], 2.5)
+			acc += hits.Len()
+			i += 1
+		}
+		b.Keep(acc)
+	}
+}
+
+@Bench
+fun BenchOctreeBuild4000(b: ^testing.Bench) {
+	let cloud = MakeBenchCloud(4000, false)
+	b.Iter { =>
+		let tree = Octree.BuildDefault(cloud)
+		b.Keep(tree.Len())
+	}
+}
+
+@Bench
+fun BenchOctreeQueryRadius64(b: ^testing.Bench) {
+	let cloud = MakeBenchCloud(4000, false)
+	let tree = Octree.BuildDefault(cloud)
+	let queries = MakeBenchQueries(64)
+	b.Iter { =>
+		var acc: I64 = 0
+		var i: I64 = 0
+		for i < queries.Len() {
+			let hits = tree.QueryRadius(queries[i], 2.5)
+			acc += hits.Len()
+			i += 1
+		}
+		b.Keep(acc)
+	}
+}
+
+@Bench
+fun BenchVoxelDownsample4000(b: ^testing.Bench) {
+	let cloud = MakeBenchCloud(4000, true)
+	b.Iter { =>
+		match VoxelDownsample(cloud, 1.0) {
+			.Ok(ds) => b.Keep(ds.Len())
+			.Err(_) => b.Keep(-1)
+		}
+	}
+}
+
+@Bench
+fun BenchSor1000(b: ^testing.Bench) {
+	let cloud = MakeBenchCloud(1000, false)
+	b.Iter { =>
+		match StatisticalOutlierRemoval(cloud, 8, 1.5) {
+			.Ok(c) => b.Keep(c.Len())
+			.Err(_) => b.Keep(-1)
+		}
+	}
+}
+
+@Bench
+fun BenchEstimateNormals1000(b: ^testing.Bench) {
+	let cloud = MakeBenchPlaneCloud(950, 50)
+	b.Iter { =>
+		match EstimateNormals(cloud, 12) {
+			.Ok(c) => b.Keep(c.Len())
+			.Err(_) => b.Keep(-1)
+		}
+	}
+}
+
+@Bench
+fun BenchFitPlaneRansac4000(b: ^testing.Bench) {
+	let cloud = MakeBenchPlaneCloud(3000, 1000)
+	b.Iter { =>
+		match FitPlaneRansac(cloud, 0.03, 200, 42u64) {
+			.Ok(res) => b.Keep(res.inlierIndices.Len())
+			.Err(_) => b.Keep(-1)
+		}
+	}
+}
+
+@Bench
+fun BenchPlyBinaryRoundTrip2000(b: ^testing.Bench) {
+	let cloud = MakeBenchCloud(2000, true)
+	b.Iter { =>
+		match EncodePly(cloud, PlyFormat.BinaryLittleEndian) {
+			.Ok(buf) => match DecodePly(buf[0..buf.Len()]) {
+				.Ok(dec) => b.Keep(dec.Len())
+				.Err(_) => b.Keep(-1)
+			}
+			.Err(_) => b.Keep(-1)
+		}
+	}
+}
+
+@Bench
+fun BenchPcdBinaryRoundTrip2000(b: ^testing.Bench) {
+	let cloud = MakeBenchCloud(2000, true)
+	b.Iter { =>
+		match EncodePcd(cloud, PcdFormat.Binary) {
+			.Ok(buf) => match DecodePcd(buf[0..buf.Len()]) {
+				.Ok(dec) => b.Keep(dec.Len())
+				.Err(_) => b.Keep(-1)
+			}
+			.Err(_) => b.Keep(-1)
+		}
+	}
+}
+
+@Bench
+fun BenchLasV14RoundTrip2000(b: ^testing.Bench) {
+	let cloud = MakeBenchCloud(2000, true)
+	b.Iter { =>
+		match EncodeLasDefault(cloud) {
+			.Ok(buf) => match DecodeLas(buf[0..buf.Len()]) {
+				.Ok(dec) => b.Keep(dec.Len())
+				.Err(_) => b.Keep(-1)
+			}
+			.Err(_) => b.Keep(-1)
+		}
+	}
+}
