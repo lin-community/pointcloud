@@ -41,11 +41,13 @@ fun ReadI64LE(data: Slice[U8], off: I64) -> I64 {
 
 fun ReadF32LE(data: Slice[U8], off: I64) -> F32 {
 	let bits = ReadU32LE(data, off)
+	// SAFETY: `F32` and `U32` are both 4-byte POD primitives; all IEEE-754 bit patterns are valid.
 	unsafe mem.BitCast[F32, U32](bits)
 }
 
 fun ReadF64LE(data: Slice[U8], off: I64) -> F64 {
 	let bits = ReadU64LE(data, off)
+	// SAFETY: `F64` and `U64` are both 8-byte POD primitives; all IEEE-754 bit patterns are valid.
 	unsafe mem.BitCast[F64, U64](bits)
 }
 
@@ -77,11 +79,13 @@ fun WriteU64LE(buf: List[U8], v: U64) {
 }
 
 fun WriteF32LE(buf: List[U8], v: F32) {
+	// SAFETY: `U32` and `F32` are both 4-byte POD primitives; bit-reinterpretation is always valid.
 	let bits = unsafe mem.BitCast[U32, F32](v)
 	WriteU32LE(buf, bits)
 }
 
 fun WriteF64LE(buf: List[U8], v: F64) {
+	// SAFETY: `U64` and `F64` are both 8-byte POD primitives; bit-reinterpretation is always valid.
 	let bits = unsafe mem.BitCast[U64, F64](v)
 	WriteU64LE(buf, bits)
 }

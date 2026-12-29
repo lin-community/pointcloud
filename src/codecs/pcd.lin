@@ -283,6 +283,7 @@ fun ParsePcdAsciiPackedRgb(tok: String, ftype: U8) -> U32 ! PointCloudError {
 		}
 	} else if ftype == b'F' {
 		let fv = try ParseFiniteF64(tok, "rgb")
+		// SAFETY: `U32` and `F32` are both 4-byte POD primitives; PCD stores packed RGB inside float32 bits.
 		.Ok(unsafe mem.BitCast[U32, F32](fv as F32))
 	} else {
 		.Err(PointCloudError.InvalidHeader("unsupported PCD rgb field type"))
@@ -503,8 +504,16 @@ pub fun DecodePcd(data: Slice[U8]) -> PointCloud ! PointCloudError {
 			.Skip => {}
 		}
 		match CheckedMulI64(sz, cnt) {
-			.Some(fieldBytes) => rowStride += fieldBytes
+			.Some(fieldBytes) => {
+				if fieldBytes > I64.MAX - rowStride {
+					return .Err(PointCloudError.Overflow("PCD row stride overflow"))
+				}
+				rowStride += fieldBytes
+			}
 			.None => return .Err(PointCloudError.Overflow("PCD field byte size overflow"))
+		}
+		if cnt > I64.MAX - totalCols {
+			return .Err(PointCloudError.Overflow("PCD total column count overflow"))
 		}
 		totalCols += cnt
 		fields.Push(PcdField{

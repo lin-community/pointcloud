@@ -258,7 +258,7 @@ pub fun EncodeLas(cloud: PointCloud, opts: LasEncodeOptions) -> List[U8] ! Point
 	// 26..58: System Identifier (32 bytes)
 	WriteFixedAscii(out, "lin-pointcloud", 32)
 	// 58..90: Generating Software (32 bytes)
-	WriteFixedAscii(out, "lin-community/pointcloud 0.1.0", 32)
+	WriteFixedAscii(out, "lin-community/pointcloud 0.1.1", 32)
 	// 90..94: Creation Day of Year & Year
 	WriteU16LE(out, 1u16)
 	WriteU16LE(out, 2026u16)

@@ -1,0 +1,239 @@
+//! Additional adversarial codec and spatial-query boundary tests for `pointcloud`.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Test
+fun TestCodecOverflowAndNonFiniteBinaryBoundaries(t: ^testing.Test) {
+	// 1. PLY binary NaN / +Inf coordinates rejected fail-closed.
+	let nanF32Bits: Array[U8, 4] = [0x00u8, 0x00u8, 0xC0u8, 0x7Fu8] // quiet NaN
+	let infF32Bits: Array[U8, 4] = [0x00u8, 0x00u8, 0x80u8, 0x7Fu8] // +Inf
+	let plyHdr = """
+		ply
+		format binary_little_endian 1.0
+		element vertex 1
+		property float x
+		property float y
+		property float z
+		end_header
+
+		"""
+
+	let plyNan = List[U8].WithCapacity(plyHdr.Len() + 12)
+	plyNan.AppendSlice(plyHdr.Bytes())
+	plyNan.AppendSlice(nanF32Bits.AsSlice())
+	var z: I64 = 0
+	for z < 8 {
+		plyNan.Push(0u8)
+		z += 1
+	}
+	let ePlyNan = t.AssertErr(DecodePly(plyNan.AsSlice()))
+	t.Assert(ePlyNan.kind == PointCloudErrorKind.MalformedData)
+
+	let plyInf = List[U8].WithCapacity(plyHdr.Len() + 12)
+	plyInf.AppendSlice(plyHdr.Bytes())
+	plyInf.AppendSlice(infF32Bits.AsSlice())
+	z = 0
+	for z < 8 {
+		plyInf.Push(0u8)
+		z += 1
+	}
+	let ePlyInf = t.AssertErr(DecodePly(plyInf.AsSlice()))
+	t.Assert(ePlyInf.kind == PointCloudErrorKind.MalformedData)
+
+	// PLY ASCII +Inf rejected.
+	let plyAsciiInf = """
+		ply
+		format ascii 1.0
+		element vertex 1
+		property float x
+		property float y
+		property float z
+		end_header
+		inf 0.0 0.0
+
+		"""
+	let ePlyAsciiInf = t.AssertErr(DecodePly(plyAsciiInf.Bytes()))
+	t.Assert(ePlyAsciiInf.kind == PointCloudErrorKind.MalformedData)
+
+	// 2. PCD WIDTH * HEIGHT overflow and row-stride overflow rejected fail-closed.
+	let pcdWhOverflow = """
+		VERSION 0.7
+		FIELDS x y z
+		SIZE 4 4 4
+		TYPE F F F
+		COUNT 1 1 1
+		WIDTH 4000000000
+		HEIGHT 4000000000
+		POINTS 1
+		DATA ascii
+
+		"""
+	let ePcdWh = t.AssertErr(DecodePcd(pcdWhOverflow.Bytes()))
+	t.Assert(ePcdWh.kind == PointCloudErrorKind.Overflow)
+
+	let pcdStrideOverflow = """
+		VERSION 0.7
+		FIELDS x y z pad
+		SIZE 4 4 4 8
+		TYPE F F F U
+		COUNT 1 1 1 2000000000000000000
+		WIDTH 1
+		HEIGHT 1
+		POINTS 1
+		DATA binary
+
+		"""
+	let ePcdStride = t.AssertErr(DecodePcd(pcdStrideOverflow.Bytes()))
+	t.Assert(ePcdStride.kind == PointCloudErrorKind.Overflow)
+
+	// PCD binary NaN coordinate rejected.
+	let pcdHdr = """
+		VERSION 0.7
+		FIELDS x y z
+		SIZE 4 4 4
+		TYPE F F F
+		COUNT 1 1 1
+		WIDTH 1
+		HEIGHT 1
+		POINTS 1
+		DATA binary
+
+		"""
+	let pcdNan = List[U8].WithCapacity(pcdHdr.Len() + 12)
+	pcdNan.AppendSlice(pcdHdr.Bytes())
+	pcdNan.AppendSlice(nanF32Bits.AsSlice())
+	z = 0
+	for z < 8 {
+		pcdNan.Push(0u8)
+		z += 1
+	}
+	let ePcdNan = t.AssertErr(DecodePcd(pcdNan.AsSlice()))
+	t.Assert(ePcdNan.kind == PointCloudErrorKind.MalformedData)
+
+	// 3. LAS header NaN scale, negative scale, NaN bounds, inverted bounds (min > max), pointCount overflow.
+	var sample = PointCloud.New()
+	sample.Push(Point3D.New(1.0, 2.0, 3.0))
+	let valid14 = t.AssertOk(EncodeLas(sample, LasEncodeOptions.V1_4(.Format0, 0.001, 0.0, 0.0, 0.0)))
+
+	// NaN scaleX (offset 131..139): IEEE-754 F64 qNaN = 0x7FF8000000000000 LE
+	let nanScale = List[U8].WithCapacity(valid14.Len())
+	nanScale.AppendSlice(valid14.AsSlice())
+	nanScale.Set(137, 0xF8u8)
+	nanScale.Set(138, 0x7Fu8)
+	let eLasNanScale = t.AssertErr(DecodeLasHeader(nanScale.AsSlice()))
+	t.Assert(eLasNanScale.kind == PointCloudErrorKind.InvalidHeader)
+
+	// Negative scaleX (set sign bit at byte 138)
+	let negScale = List[U8].WithCapacity(valid14.Len())
+	negScale.AppendSlice(valid14.AsSlice())
+	negScale.Set(138, negScale[138] | 0x80u8)
+	let eLasNegScale = t.AssertErr(DecodeLasHeader(negScale.AsSlice()))
+	t.Assert(eLasNegScale.kind == PointCloudErrorKind.InvalidHeader)
+
+	// NaN offsetX (offset 155..163)
+	let nanOff = List[U8].WithCapacity(valid14.Len())
+	nanOff.AppendSlice(valid14.AsSlice())
+	nanOff.Set(161, 0xF8u8)
+	nanOff.Set(162, 0x7Fu8)
+	let eLasNanOff = t.AssertErr(DecodeLasHeader(nanOff.AsSlice()))
+	t.Assert(eLasNanOff.kind == PointCloudErrorKind.InvalidHeader)
+
+	// Inverted bounds: swap maxX (179..187) and minX (187..195) after making minX > maxX
+	var twoPts = PointCloud.New()
+	twoPts.Push(Point3D.New(1.0, 2.0, 3.0))
+	twoPts.Push(Point3D.New(5.0, 6.0, 7.0))
+	let valid2 = t.AssertOk(EncodeLas(twoPts, LasEncodeOptions.V1_4(.Format0, 0.001, 0.0, 0.0, 0.0)))
+	let invBounds = List[U8].WithCapacity(valid2.Len())
+	invBounds.AppendSlice(valid2.AsSlice())
+	var b: I64 = 0
+	for b < 8 {
+		let tmp = invBounds[179 + b]
+		invBounds.Set(179 + b, invBounds[187 + b])
+		invBounds.Set(187 + b, tmp)
+		b += 1
+	}
+	let eLasInv = t.AssertErr(DecodeLasHeader(invBounds.AsSlice()))
+	t.Assert(eLasInv.kind == PointCloudErrorKind.InvalidHeader)
+
+	// Huge extended pointCount (offset 247..255) rejected before allocation
+	let hugePts = List[U8].WithCapacity(valid14.Len())
+	hugePts.AppendSlice(valid14.AsSlice())
+	// Zero legacy count (107..111) so mismatch check does not trigger first, then set huge extCount
+	hugePts.Set(107, 0u8)
+	hugePts.Set(108, 0u8)
+	hugePts.Set(109, 0u8)
+	hugePts.Set(110, 0u8)
+	hugePts.Set(252, 0x01u8)
+	let eLasHuge = t.AssertErr(DecodeLasHeader(hugePts.AsSlice()))
+	t.Assert(eLasHuge.kind == PointCloudErrorKind.Overflow)
+
+	// Encode rejects non-finite point coordinates across all 3 codecs.
+	let zero = 0.0
+	let nanVal = zero / zero
+	var nanCloud = PointCloud.New()
+	nanCloud.Push(Point3D.New(nanVal, 0.0, 0.0))
+	_ = t.AssertErr(EncodePly(nanCloud, .Ascii))
+	_ = t.AssertErr(EncodePcd(nanCloud, .Binary))
+	_ = t.AssertErr(EncodeLasDefault(nanCloud))
+}
+
+@Test
+fun TestSpatialQueryNaNAndBoundarySemantics(t: ^testing.Test) {
+	var cloud = PointCloud.New()
+	cloud.Push(Point3D.New(0.0, 0.0, 0.0))
+	cloud.Push(Point3D.New(1.0, 0.0, 0.0))
+	cloud.Push(Point3D.New(0.0, 1.0, 0.0))
+	cloud.Push(Point3D.New(0.0, 0.0, 1.0))
+
+	let kd = KdTree3D.Build(cloud)
+	let oct = Octree.Build(cloud, 0, 0) // clamped safely to maxDepth=1, leafCapacity=1
+	t.Equal(oct.MaxDepth(), 1)
+	t.Equal(oct.LeafCapacity(), 1)
+
+	let zero = 0.0
+	let nan = zero / zero
+	let inf = 1.0 / zero
+
+	// Non-finite queries, non-positive k, negative/NaN/Inf radius must return empty safely.
+	t.AssertNone(kd.Nearest(Vec3.New(nan, 0.0, 0.0)))
+	t.AssertNone(kd.Nearest(Vec3.New(inf, 0.0, 0.0)))
+	t.Equal(kd.NearestK(Vec3.Zero(), 0).Len(), 0)
+	t.Equal(kd.NearestK(Vec3.Zero(), -5).Len(), 0)
+	t.Equal(kd.RadiusSearch(Vec3.Zero(), -0.001).Len(), 0)
+	t.Equal(kd.RadiusSearch(Vec3.Zero(), nan).Len(), 0)
+	t.Equal(kd.RadiusSearch(Vec3.Zero(), inf).Len(), 0)
+	t.Equal(kd.RadiusSearch(Vec3.New(nan, 0.0, 0.0), 5.0).Len(), 0)
+
+	t.Equal(oct.QueryRadius(Vec3.Zero(), -1.0).Len(), 0)
+	t.Equal(oct.QueryRadius(Vec3.Zero(), nan).Len(), 0)
+	t.Equal(oct.QueryRadius(Vec3.Zero(), inf).Len(), 0)
+	t.Equal(oct.QueryRadius(Vec3.New(nan, 0.0, 0.0), 5.0).Len(), 0)
+
+	// Invalid AABB (min > max or NaN) returns empty.
+	t.Equal(oct.QueryBox(Aabb3D.New(2.0, 0.0, 0.0, 1.0, 1.0, 1.0)).Len(), 0)
+	t.Equal(oct.QueryBox(Aabb3D.New(nan, 0.0, 0.0, 1.0, 1.0, 1.0)).Len(), 0)
+
+	// Exact inclusive boundary semantics: radius == 0 hits origin only; radius == 1 hits all 4.
+	t.Equal(kd.RadiusSearch(Vec3.Zero(), 0.0).Len(), 1)
+	t.Equal(oct.QueryRadius(Vec3.Zero(), 0.0).Len(), 1)
+	t.Equal(kd.RadiusSearch(Vec3.Zero(), 1.0).Len(), 4)
+	t.Equal(oct.QueryRadius(Vec3.Zero(), 1.0).Len(), 4)
+
+	// Exact AABB corner/face boundary hits.
+	let unitBox = Aabb3D.New(0.0, 0.0, 0.0, 1.0, 1.0, 1.0)
+	t.Equal(oct.QueryBox(unitBox).Len(), 4)
+	let pointBox = Aabb3D.New(1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+	let hit = oct.QueryBox(pointBox)
+	t.Equal(hit.Len(), 1)
+	t.Equal(hit[0], 1)
+
+	// Octree with all-NaN points fails closed to empty tree without NaN root bounds.
+	var nanOnly = PointCloud.New()
+	nanOnly.Push(Point3D.New(nan, nan, nan))
+	let nanOct = Octree.BuildDefault(nanOnly)
+	t.AssertNone(nanOct.Bounds())
+	t.Equal(nanOct.QueryBox(unitBox).Len(), 0)
+	t.Equal(nanOct.QueryRadius(Vec3.Zero(), 10.0).Len(), 0)
+}

@@ -496,33 +496,52 @@ def Octree {
 			return tree
 		}
 
-		var minX = xs[0]
-		var maxX = minX
-		var minY = ys[0]
-		var maxY = minY
-		var minZ = zs[0]
-		var maxZ = minZ
-		i = 1
+		var hasFinite = false
+		var minX = 0.0
+		var maxX = 0.0
+		var minY = 0.0
+		var maxY = 0.0
+		var minZ = 0.0
+		var maxZ = 0.0
+		i = 0
 		for i < n {
-			if xs[i] < minX {
-				minX = xs[i]
-			}
-			if xs[i] > maxX {
-				maxX = xs[i]
-			}
-			if ys[i] < minY {
-				minY = ys[i]
-			}
-			if ys[i] > maxY {
-				maxY = ys[i]
-			}
-			if zs[i] < minZ {
-				minZ = zs[i]
-			}
-			if zs[i] > maxZ {
-				maxZ = zs[i]
+			let x = xs[i]
+			let y = ys[i]
+			let z = zs[i]
+			if math.IsFinite(x) && math.IsFinite(y) && math.IsFinite(z) {
+				if !hasFinite {
+					minX = x
+					maxX = x
+					minY = y
+					maxY = y
+					minZ = z
+					maxZ = z
+					hasFinite = true
+				} else {
+					if x < minX {
+						minX = x
+					}
+					if x > maxX {
+						maxX = x
+					}
+					if y < minY {
+						minY = y
+					}
+					if y > maxY {
+						maxY = y
+					}
+					if z < minZ {
+						minZ = z
+					}
+					if z > maxZ {
+						maxZ = z
+					}
+				}
 			}
 			i += 1
+		}
+		if !hasFinite {
+			return tree
 		}
 
 		// Ensure non-zero extent along every axis to keep octant splitting well-conditioned
