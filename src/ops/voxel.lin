@@ -1,0 +1,391 @@
+//! Uniform 3D voxel grid downsampling (`pointcloud.ops`).
+
+import core.math
+import core.sort
+import pointcloud.types { Point3D; PointCloud; PointCloudError; Vec3 }
+
+@NoGC
+fun EmitVoxelCentroidFast(
+	pts: List[Point3D],
+	keys: List[VoxelKey],
+	start: I64,
+	end: I64,
+	hasColor: Bool,
+	hasNormals: Bool,
+	hasIntensity: Bool,
+	hasClassification: Bool,
+) -> Point3D {
+	let count = end - start
+	let p0 = pts[keys[start].ptIdx]
+	if count == 1 {
+		var nx = 0.0f32
+		var ny = 0.0f32
+		var nz = 0.0f32
+		if hasNormals {
+			let len = math.Sqrt(p0.nx as F64 * p0.nx as F64 + p0.ny as F64 * p0.ny as F64 + p0.nz as F64 * p0.nz as F64)
+			if math.IsFinite(len) && len > 1e-15 {
+				let invL = 1.0 / len
+				nx = (p0.nx as F64 * invL) as F32
+				ny = (p0.ny as F64 * invL) as F32
+				nz = (p0.nz as F64 * invL) as F32
+			}
+		}
+		return Point3D{
+			x: p0.x
+			y: p0.y
+			z: p0.z
+			intensity: if hasIntensity { p0.intensity } else { 0.0f32 }
+			r: if hasColor { p0.r } else { 0u8 }
+			g: if hasColor { p0.g } else { 0u8 }
+			b: if hasColor { p0.b } else { 0u8 }
+			nx: nx
+			ny: ny
+			nz: nz
+			classification: p0.classification
+		}
+	}
+
+	var sx = p0.x
+	var sy = p0.y
+	var sz = p0.z
+	var sr = if hasColor { p0.r as F64 } else { 0.0 }
+	var sg = if hasColor { p0.g as F64 } else { 0.0 }
+	var sb = if hasColor { p0.b as F64 } else { 0.0 }
+	var si = if hasIntensity {
+		p0.intensity as F64
+	} else {
+		0.0
+	}
+	var snx = if hasNormals { p0.nx as F64 } else { 0.0 }
+	var sny = if hasNormals { p0.ny as F64 } else { 0.0 }
+	var snz = if hasNormals { p0.nz as F64 } else { 0.0 }
+
+	var bestClass = p0.classification
+	var hist: Array[I32, 256] = Array.Zero()
+	var minC: I64 = 255
+	var maxC: I64 = 0
+	if hasClassification {
+		let c0 = p0.classification as I64
+		hist[c0] = 1i32
+		minC = c0
+		maxC = c0
+	}
+
+	var j = start + 1
+	for j < end {
+		let p = pts[keys[j].ptIdx]
+		sx += p.x
+		sy += p.y
+		sz += p.z
+		if hasColor {
+			sr += p.r as F64
+			sg += p.g as F64
+			sb += p.b as F64
+		}
+		if hasIntensity {
+			si += p.intensity as F64
+		}
+		if hasNormals {
+			snx += p.nx as F64
+			sny += p.ny as F64
+			snz += p.nz as F64
+		}
+		if hasClassification {
+			let c = p.classification as I64
+			hist[c] = hist[c] + 1i32
+			if c < minC {
+				minC = c
+			}
+			if c > maxC {
+				maxC = c
+			}
+		}
+		j += 1
+	}
+
+	let inv = 1.0 / count as F64
+	var nx = 0.0f32
+	var ny = 0.0f32
+	var nz = 0.0f32
+	if hasNormals {
+		let len = math.Sqrt(snx * snx + sny * sny + snz * snz)
+		if math.IsFinite(len) && len > 1e-15 {
+			let invL = 1.0 / len
+			nx = (snx * invL) as F32
+			ny = (sny * invL) as F32
+			nz = (snz * invL) as F32
+		}
+	}
+	if hasClassification {
+		var bestVotes: I32 = 0i32
+		var c = minC
+		for c <= maxC {
+			let v = hist[c]
+			if v > bestVotes {
+				bestVotes = v
+				bestClass = c as U8
+			}
+			c += 1
+		}
+	}
+
+	Point3D{
+		x: sx * inv
+		y: sy * inv
+		z: sz * inv
+		intensity: if hasIntensity {
+			(si * inv) as F32
+		} else {
+			0.0f32
+		}
+		r: if hasColor {
+			ClampRoundU8(sr * inv)
+		} else {
+			0u8
+		}
+		g: if hasColor {
+			ClampRoundU8(sg * inv)
+		} else {
+			0u8
+		}
+		b: if hasColor {
+			ClampRoundU8(sb * inv)
+		} else {
+			0u8
+		}
+		nx: nx
+		ny: ny
+		nz: nz
+		classification: bestClass
+	}
+}
+
+/// Downsamples `cloud` on a uniform 3D voxel grid of edge length `voxelSize`,
+/// computing per-voxel centroids and averaged color, intensity, and unit normals.
+pub fun VoxelDownsample(cloud: PointCloud, voxelSize: F64) -> PointCloud ! PointCloudError {
+	if !math.IsFinite(voxelSize) || voxelSize <= 0.0 {
+		return .Err(PointCloudError.InvalidArg("voxelSize must be finite and > 0"))
+	}
+	let n = cloud.Len()
+	if n == 0 {
+		return .Ok(PointCloud{
+			points: []
+			hasColor: cloud.hasColor
+			hasNormals: cloud.hasNormals
+			hasIntensity: cloud.hasIntensity
+			hasClassification: cloud.hasClassification
+		})
+	}
+
+	let pts = cloud.points
+	let invVoxel = 1.0 / voxelSize
+	let maxGridCoord = 4503599627370496.0 // 2^52 exact F64 integer bound
+	let packBias: I64 = 524288
+	let packMin: I64 = -524288
+	let packMax: I64 = 524287
+
+	// Fast path: pack (ix, iy, iz) into 60-bit order-preserving U64 when all coords fit in [-524288, 524287]
+	let keys = List[VoxelKey].WithCapacity(n)
+	var fitsPacked = true
+	var i: I64 = 0
+	for i < n {
+		let p = pts[i]
+		if !p.IsFinite() {
+			return .Err(PointCloudError.MalformedData("point contains non-finite coordinates"))
+		}
+		let gx = math.Floor(p.x * invVoxel)
+		let gy = math.Floor(p.y * invVoxel)
+		let gz = math.Floor(p.z * invVoxel)
+		if !math.IsFinite(gx) || !math.IsFinite(gy) || !math.IsFinite(gz) ||
+				math.Abs(gx) >= maxGridCoord || math.Abs(gy) >= maxGridCoord ||
+				math.Abs(gz) >= maxGridCoord {
+			return .Err(PointCloudError.Overflow("voxel grid coordinate exceeds safe integer range"))
+		}
+		let ix = gx as I64
+		let iy = gy as I64
+		let iz = gz as I64
+		if fitsPacked && ix >= packMin && ix <= packMax && iy >= packMin && iy <= packMax &&
+				iz >= packMin && iz <= packMax {
+			let packed = (((ix + packBias) as U64) << 40u64) | (((iy + packBias) as U64) << 20u64) |
+				((iz + packBias) as U64)
+			keys.Push(VoxelKey{ key: packed; ptIdx: i })
+		} else {
+			fitsPacked = false
+		}
+		i += 1
+	}
+
+	if fitsPacked {
+		SortVoxelKeys(keys)
+		let out = List[Point3D].WithCapacity(math.MaxI64(16, n / 4))
+		var start: I64 = 0
+		for start < n {
+			let k0 = keys[start].key
+			var end = start + 1
+			for end < n && keys[end].key == k0 {
+				end += 1
+			}
+			out.Push(EmitVoxelCentroidFast(
+				pts,
+				keys,
+				start,
+				end,
+				cloud.hasColor,
+				cloud.hasNormals,
+				cloud.hasIntensity,
+				cloud.hasClassification,
+			))
+			start = end
+		}
+		return .Ok(PointCloud{
+			points: out
+			hasColor: cloud.hasColor
+			hasNormals: cloud.hasNormals
+			hasIntensity: cloud.hasIntensity
+			hasClassification: cloud.hasClassification
+		})
+	}
+
+	// Fallback path for extreme coordinates outside [-524288, 524287]
+	var entries = List[VoxelEntry].WithCapacity(n)
+	i = 0
+	for i < n {
+		let p = pts[i]
+		entries.Push(VoxelEntry{
+			ix: math.Floor(p.x * invVoxel) as I64
+			iy: math.Floor(p.y * invVoxel) as I64
+			iz: math.Floor(p.z * invVoxel) as I64
+			ptIdx: i
+		})
+		i += 1
+	}
+
+	sort.SortBy[List[VoxelEntry], VoxelEntry](var entries, CmpVoxelEntry)
+
+	var out = List[Point3D].New()
+	var start: I64 = 0
+	for start < n {
+		let key = entries[start]
+		var end = start + 1
+		for end < n && entries[end].ix == key.ix && entries[end].iy == key.iy && entries[end].iz == key.iz {
+			end += 1
+		}
+
+		let count = end - start
+		var sx = 0.0
+		var sy = 0.0
+		var sz = 0.0
+		var sr = 0.0
+		var sg = 0.0
+		var sb = 0.0
+		var si = 0.0
+		var snx = 0.0
+		var sny = 0.0
+		var snz = 0.0
+		let firstClass = pts[entries[start].ptIdx].classification
+		var hist: Array[I32, 256] = Array.Zero()
+		var minC: I64 = 255
+		var maxC: I64 = 0
+
+		var j = start
+		for j < end {
+			let p = pts[entries[j].ptIdx]
+			sx += p.x
+			sy += p.y
+			sz += p.z
+			if cloud.hasColor {
+				sr += p.r as F64
+				sg += p.g as F64
+				sb += p.b as F64
+			}
+			if cloud.hasIntensity {
+				si += p.intensity as F64
+			}
+			if cloud.hasNormals {
+				snx += p.nx as F64
+				sny += p.ny as F64
+				snz += p.nz as F64
+			}
+			if cloud.hasClassification && count > 1 {
+				let c = p.classification as I64
+				hist[c] = hist[c] + 1i32
+				if c < minC {
+					minC = c
+				}
+				if c > maxC {
+					maxC = c
+				}
+			}
+			j += 1
+		}
+
+		let inv = 1.0 / count as F64
+		var nx = 0.0f32
+		var ny = 0.0f32
+		var nz = 0.0f32
+		if cloud.hasNormals {
+			let nVec = Vec3.New(snx, sny, snz)
+			match nVec.Normalize() {
+				.Some(u) => {
+					nx = u.x as F32
+					ny = u.y as F32
+					nz = u.z as F32
+				}
+				.None => {}
+			}
+		}
+
+		var bestClass = firstClass
+		if cloud.hasClassification && count > 1 {
+			var bestVotes: I32 = 0i32
+			var c = minC
+			for c <= maxC {
+				let v = hist[c]
+				if v > bestVotes {
+					bestVotes = v
+					bestClass = c as U8
+				}
+				c += 1
+			}
+		}
+
+		out.Push(Point3D{
+			x: sx * inv
+			y: sy * inv
+			z: sz * inv
+			intensity: if cloud.hasIntensity {
+				(si * inv) as F32
+			} else {
+				0.0f32
+			}
+			r: if cloud.hasColor {
+				ClampRoundU8(sr * inv)
+			} else {
+				0u8
+			}
+			g: if cloud.hasColor {
+				ClampRoundU8(sg * inv)
+			} else {
+				0u8
+			}
+			b: if cloud.hasColor {
+				ClampRoundU8(sb * inv)
+			} else {
+				0u8
+			}
+			nx: nx
+			ny: ny
+			nz: nz
+			classification: bestClass
+		})
+		start = end
+	}
+
+	.Ok(PointCloud{
+		points: out
+		hasColor: cloud.hasColor
+		hasNormals: cloud.hasNormals
+		hasIntensity: cloud.hasIntensity
+		hasClassification: cloud.hasClassification
+	})
+}

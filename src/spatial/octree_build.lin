@@ -1,0 +1,150 @@
+//! Recursive ping-pong scatter builder for `Octree` (`pointcloud.spatial`).
+
+import core.math
+import pointcloud.types { Aabb3D }
+
+fun OctreeBuildRange(
+	nodes: List[OctreeNode],
+	xs: List[F64],
+	ys: List[F64],
+	zs: List[F64],
+	src: List[I64],
+	dst: List[I64],
+	srcIsTmp: Bool,
+	start: I64,
+	end: I64,
+	bounds: Aabb3D,
+	depth: I64,
+	maxDepth: I64,
+	leafCapacity: I64,
+) -> I64 {
+	let count = end - start
+	let minDim = math.Min(bounds.maxX - bounds.minX, math.Min(bounds.maxY - bounds.minY, bounds.maxZ - bounds.minZ))
+
+	if count <= leafCapacity || depth >= maxDepth || minDim <= 1e-12 {
+		if srcIsTmp {
+			var ci = start
+			for ci < end {
+				dst.Set(ci, src[ci])
+				ci += 1
+			}
+		}
+		let nodeIdx = nodes.Len()
+		nodes.Push(OctreeNode{
+			bounds: bounds
+			children: [-1, -1, -1, -1, -1, -1, -1, -1]
+			start: start
+			count: count
+			isLeaf: true
+			depth: depth
+		})
+		return nodeIdx
+	}
+
+	let cx = 0.5 * (bounds.minX + bounds.maxX)
+	let cy = 0.5 * (bounds.minY + bounds.maxY)
+	let cz = 0.5 * (bounds.minZ + bounds.maxZ)
+
+	// Pass 1: count points per octant into stack array (zero heap allocation)
+	var counts: Array[I64, 8] = Array.Zero()
+	var i = start
+	for i < end {
+		let pi = src[i]
+		var oct: I64 = 0
+		if xs[pi] >= cx {
+			oct = oct | 1
+		}
+		if ys[pi] >= cy {
+			oct = oct | 2
+		}
+		if zs[pi] >= cz {
+			oct = oct | 4
+		}
+		counts[oct] += 1
+		i += 1
+	}
+
+	// Prefix sums for contiguous in-place octant sub-ranges
+	var offsets: Array[I64, 8] = Array.Zero()
+	var writePos: Array[I64, 8] = Array.Zero()
+	var running = start
+	var oct: I64 = 0
+	for oct < 8 {
+		offsets[oct] = running
+		writePos[oct] = running
+		running += counts[oct]
+		oct += 1
+	}
+
+	// Pass 2: ping-pong scatter from src into dst (copy-back only once at odd-depth leaves)
+	i = start
+	for i < end {
+		let pi = src[i]
+		var o: I64 = 0
+		if xs[pi] >= cx {
+			o = o | 1
+		}
+		if ys[pi] >= cy {
+			o = o | 2
+		}
+		if zs[pi] >= cz {
+			o = o | 4
+		}
+		let dstIdx = writePos[o]
+		dst.Set(dstIdx, pi)
+		writePos[o] = dstIdx + 1
+		i += 1
+	}
+
+	let nodeIdx = nodes.Len()
+	nodes.Push(OctreeNode{
+		bounds: bounds
+		children: [-1, -1, -1, -1, -1, -1, -1, -1]
+		start: start
+		count: count
+		isLeaf: false
+		depth: depth
+	})
+
+	var children: Array[I64, 8] = [-1, -1, -1, -1, -1, -1, -1, -1]
+	oct = 0
+	for oct < 8 {
+		let c = counts[oct]
+		if c > 0 {
+			let cStart = offsets[oct]
+			let cMinX = if (oct & 1) != 0 { cx } else { bounds.minX }
+			let cMaxX = if (oct & 1) != 0 { bounds.maxX } else { cx }
+			let cMinY = if (oct & 2) != 0 { cy } else { bounds.minY }
+			let cMaxY = if (oct & 2) != 0 { bounds.maxY } else { cy }
+			let cMinZ = if (oct & 4) != 0 { cz } else { bounds.minZ }
+			let cMaxZ = if (oct & 4) != 0 { bounds.maxZ } else { cz }
+			let childBox = Aabb3D.New(cMinX, cMinY, cMinZ, cMaxX, cMaxY, cMaxZ)
+			children[oct] = OctreeBuildRange(
+				nodes,
+				xs,
+				ys,
+				zs,
+				dst,
+				src,
+				!srcIsTmp,
+				cStart,
+				cStart + c,
+				childBox,
+				depth + 1,
+				maxDepth,
+				leafCapacity,
+			)
+		}
+		oct += 1
+	}
+
+	nodes.Set(nodeIdx, OctreeNode{
+		bounds: bounds
+		children: children
+		start: start
+		count: count
+		isLeaf: false
+		depth: depth
+	})
+	nodeIdx
+}

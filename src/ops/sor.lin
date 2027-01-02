@@ -1,0 +1,239 @@
+//! Statistical Outlier Removal (SOR) filtering (`pointcloud.ops`).
+
+import core.math
+import pointcloud.spatial { KdTree3D }
+import pointcloud.types { Point3D; PointCloud; PointCloudError }
+
+/// Zero-allocation k-NN mean distance for SOR (`k <= 64`, excludes `selfIdx`, skips sorting).
+@NoGC
+fun OpsSorMeanDistSmall(nodes: List[OpsKdNode], root: I64, qx: F64, qy: F64, qz: F64, selfIdx: I64, k: I64) -> F64 {
+	if !math.IsFinite(qx) || !math.IsFinite(qy) || !math.IsFinite(qz) {
+		return 0.0
+	}
+	var hD2: Array[F64, 64] = Array.Zero()
+	var hLen: I64 = 0
+
+	var nodeStack: Array[I64, 64] = Array.Zero()
+	var minD2Stack: Array[F64, 64] = Array.Zero()
+	var sp: I64 = 1
+	nodeStack[0] = root
+	minD2Stack[0] = 0.0
+
+	for sp > 0 {
+		sp -= 1
+		if hLen == k && minD2Stack[sp] > hD2[0] {
+			continue
+		}
+		var cur = nodeStack[sp]
+		for cur >= 0 {
+			let node = nodes[cur]
+			let dx = qx - node.x
+			let dy = qy - node.y
+			let dz = qz - node.z
+			if node.pointIdx != selfIdx {
+				let d2 = dx * dx + dy * dy + dz * dz
+				if hLen < k {
+					var idx = hLen
+					hLen += 1
+					for idx > 0 {
+						let par = (idx - 1) >> 1
+						if d2 > hD2[par] {
+							hD2[idx] = hD2[par]
+							idx = par
+						} else {
+							break
+						}
+					}
+					hD2[idx] = d2
+				} else if d2 < hD2[0] {
+					var idx: I64 = 0
+					for {
+						let left = (idx << 1) + 1
+						if left >= hLen {
+							break
+						}
+						let right = left + 1
+						var largest = left
+						var largestD2 = hD2[left]
+						if right < hLen && hD2[right] > largestD2 {
+							largest = right
+							largestD2 = hD2[right]
+						}
+						if largestD2 > d2 {
+							hD2[idx] = largestD2
+							idx = largest
+						} else {
+							break
+						}
+					}
+					hD2[idx] = d2
+				}
+			}
+
+			let diff = if node.axis == 0 {
+				dx
+			} else if node.axis == 1 {
+				dy
+			} else {
+				dz
+			}
+			let nearChild = if diff <= 0.0 { node.left } else { node.right }
+			let farChild = if diff <= 0.0 { node.right } else { node.left }
+
+			if farChild >= 0 {
+				let pd2 = diff * diff
+				if (hLen < k || pd2 <= hD2[0]) && sp < 64 {
+					nodeStack[sp] = farChild
+					minD2Stack[sp] = pd2
+					sp += 1
+				}
+			}
+			cur = nearChild
+		}
+	}
+
+	if hLen == 0 {
+		return 0.0
+	}
+	var sumD = 0.0
+	var j: I64 = 0
+	for j < hLen {
+		let d2 = hD2[j]
+		if d2 > 0.0 {
+			sumD += math.Sqrt(d2)
+		}
+		j += 1
+	}
+	sumD / hLen as F64
+}
+
+/// Detailed output of Statistical Outlier Removal (SOR).
+pub struct SorResult {
+	pub cloud: PointCloud
+	pub inlierIndices: List[I64]
+	pub outlierIndices: List[I64]
+	pub meanDistance: F64
+	pub stdDev: F64
+	pub threshold: F64
+}
+
+/// Removes statistical outliers whose mean distance to their `k` nearest neighbors exceeds
+/// `mean + stdRatio * stdDev`, returning full diagnostics and index partitions.
+pub fun StatisticalOutlierRemovalDetailed(cloud: PointCloud, k: I64, stdRatio: F64) -> SorResult ! PointCloudError {
+	if k < 1 {
+		return .Err(PointCloudError.InvalidArg("k must be >= 1"))
+	}
+	if !math.IsFinite(stdRatio) || stdRatio < 0.0 {
+		return .Err(PointCloudError.InvalidArg("stdRatio must be finite and >= 0"))
+	}
+	let n = cloud.Len()
+	if n == 0 {
+		return .Ok(SorResult{
+			cloud: cloud.Clone()
+			inlierIndices: []
+			outlierIndices: []
+			meanDistance: 0.0
+			stdDev: 0.0
+			threshold: 0.0
+		})
+	}
+	if n == 1 {
+		return .Ok(SorResult{
+			cloud: cloud.Clone()
+			inlierIndices: [0]
+			outlierIndices: []
+			meanDistance: 0.0
+			stdDev: 0.0
+			threshold: 0.0
+		})
+	}
+
+	let pts = cloud.points
+	let meanDists = List[F64].WithCapacity(n)
+	var sumMeans = 0.0
+	let effK = if k < n - 1 { k } else { n - 1 }
+
+	if effK <= 64 {
+		let built = OpsBuildKdTree(pts)
+		let nodes = built.0
+		let root = built.1
+		var i: I64 = 0
+		for i < n {
+			let p = pts[i]
+			let md = OpsSorMeanDistSmall(nodes, root, p.x, p.y, p.z, i, effK)
+			meanDists.Push(md)
+			sumMeans += md
+			i += 1
+		}
+	} else {
+		let tree = KdTree3D.Build(cloud)
+		let queryK = if k + 1 < n { k + 1 } else { n }
+		var i: I64 = 0
+		for i < n {
+			let p = pts[i]
+			let neighbors = tree.NearestK(p.Position(), queryK)
+			var sumD = 0.0
+			var cnt: I64 = 0
+			var j: I64 = 0
+			for j < neighbors.Len() && cnt < k {
+				let nb = neighbors[j]
+				if nb.index != i {
+					sumD += nb.dist
+					cnt += 1
+				}
+				j += 1
+			}
+			let md = if cnt > 0 { sumD / cnt as F64 } else { 0.0 }
+			meanDists.Push(md)
+			sumMeans += md
+			i += 1
+		}
+	}
+
+	let globalMean = sumMeans / n as F64
+	var sumVar = 0.0
+	var i: I64 = 0
+	for i < n {
+		let diff = meanDists[i] - globalMean
+		sumVar += diff * diff
+		i += 1
+	}
+	let stdDev = math.Sqrt(sumVar / n as F64)
+	let threshold = globalMean + stdRatio * stdDev
+	let eps = 1e-12 * math.Max(1.0, math.Abs(threshold))
+
+	var inliers = List[I64].WithCapacity(n)
+	var outliers = List[I64].New()
+	var filtered = List[Point3D].WithCapacity(n)
+	i = 0
+	for i < n {
+		if meanDists[i] <= threshold + eps {
+			inliers.Push(i)
+			filtered.Push(pts[i])
+		} else {
+			outliers.Push(i)
+		}
+		i += 1
+	}
+
+	.Ok(SorResult{
+		cloud: PointCloud{
+			points: filtered
+			hasColor: cloud.hasColor
+			hasNormals: cloud.hasNormals
+			hasIntensity: cloud.hasIntensity
+			hasClassification: cloud.hasClassification
+		}
+		inlierIndices: inliers
+		outlierIndices: outliers
+		meanDistance: globalMean
+		stdDev: stdDev
+		threshold: threshold
+	})
+}
+
+/// Removes statistical outliers using `KdTree3D`, returning the filtered `PointCloud`.
+pub fun StatisticalOutlierRemoval(cloud: PointCloud, k: I64, stdRatio: F64) -> PointCloud ! PointCloudError {
+	let res = try StatisticalOutlierRemovalDetailed(cloud, k, stdRatio)
+	.Ok(res.cloud)
+}

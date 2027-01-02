@@ -1,7 +1,7 @@
-//! PCD v0.7 (Point Cloud Data) ASCII and binary point cloud codec (`pointcloud.codecs`).
+//! PCD v0.7 (Point Cloud Data) format types and ASCII/binary encoder (`pointcloud.codecs`).
 
 import core.math
-import pointcloud.types { Point3D; PointCloud; PointCloudError }
+import pointcloud.types { PointCloud; PointCloudError }
 import std.strings
 
 /// PCD v0.7 data storage format.
@@ -10,74 +10,14 @@ pub enum PcdFormat {
 	Binary
 }
 
-enum PcdFieldRole {
-	X
-	Y
-	Z
-	Nx
-	Ny
-	Nz
-	RgbPacked
-	R
-	G
-	B
-	Intensity
-	Classification
-	Skip
-}
-
-struct PcdField {
-	name: String
-	size: I64
-	fieldType: U8 // b'F', b'I', b'U'
-	count: I64
-	role: PcdFieldRole
-}
-
-fun ClassifyPcdField(name: String) -> PcdFieldRole {
-	if name == "x" {
-		return .X
-	}
-	if name == "y" {
-		return .Y
-	}
-	if name == "z" {
-		return .Z
-	}
-	if name == "normal_x" || name == "nx" {
-		return .Nx
-	}
-	if name == "normal_y" || name == "ny" {
-		return .Ny
-	}
-	if name == "normal_z" || name == "nz" {
-		return .Nz
-	}
-	if name == "rgb" || name == "rgba" {
-		return .RgbPacked
-	}
-	if name == "r" || name == "red" {
-		return .R
-	}
-	if name == "g" || name == "green" {
-		return .G
-	}
-	if name == "b" || name == "blue" {
-		return .B
-	}
-	if name == "intensity" {
-		return .Intensity
-	}
-	if name == "classification" || name == "label" {
-		return .Classification
-	}
-	.Skip
-}
-
+@Inline
+@NoGC
 fun PackRgbU32(r: U8, g: U8, b: U8) -> U32 {
 	((r as U32) << 16u32) | ((g as U32) << 8u32) | (b as U32)
 }
 
+@Inline
+@NoGC
 fun UnpackRgbU32(packed: U32) -> struct(U8, U8, U8) {
 	let r = ((packed >> 16u32) & 0xFFu32) as U8
 	let g = ((packed >> 8u32) & 0xFFu32) as U8
@@ -88,91 +28,107 @@ fun UnpackRgbU32(packed: U32) -> struct(U8, U8, U8) {
 /// Encodes `cloud` in PCD v0.7 format (`Ascii` or `Binary`).
 pub fun EncodePcd(cloud: PointCloud, format: PcdFormat) -> List[U8] ! PointCloudError {
 	let n = cloud.Len()
-	var i: I64 = 0
-	for i < n {
-		let p = cloud.points[i]
-		if !p.IsFinite() {
-			return .Err(PointCloudError.MalformedData("cannot encode non-finite point coordinates to PCD"))
-		}
-		if cloud.hasNormals &&
-				(!math.IsFinite(p.nx as F64) || !math.IsFinite(p.ny as F64) || !math.IsFinite(p.nz as F64)) {
-			return .Err(PointCloudError.MalformedData("cannot encode non-finite point normal to PCD"))
-		}
-		if cloud.hasIntensity && !math.IsFinite(p.intensity as F64) {
-			return .Err(PointCloudError.MalformedData("cannot encode non-finite intensity to PCD"))
-		}
-		i += 1
-	}
+	let pts = cloud.points
+	let hasNormals = cloud.hasNormals
+	let hasColor = cloud.hasColor
+	let hasIntensity = cloud.hasIntensity
+	let hasClassification = cloud.hasClassification
 
-	let fieldsSb = StringBuilder.New()
-	let sizeSb = StringBuilder.New()
-	let typeSb = StringBuilder.New()
-	let countSb = StringBuilder.New()
-
-	fieldsSb.Append("FIELDS x y z")
-	sizeSb.Append("SIZE 8 8 8")
-	typeSb.Append("TYPE F F F")
-	countSb.Append("COUNT 1 1 1")
-
-	if cloud.hasNormals {
-		fieldsSb.Append(" normal_x normal_y normal_z")
-		sizeSb.Append(" 4 4 4")
-		typeSb.Append(" F F F")
-		countSb.Append(" 1 1 1")
-	}
-	if cloud.hasColor {
-		fieldsSb.Append(" rgb")
-		sizeSb.Append(" 4")
-		typeSb.Append(" U")
-		countSb.Append(" 1")
-	}
-	if cloud.hasIntensity {
-		fieldsSb.Append(" intensity")
-		sizeSb.Append(" 4")
-		typeSb.Append(" F")
-		countSb.Append(" 1")
-	}
-	if cloud.hasClassification {
-		fieldsSb.Append(" label")
-		sizeSb.Append(" 1")
-		typeSb.Append(" U")
-		countSb.Append(" 1")
-	}
-
-	let recordBytes = 24 + (if cloud.hasNormals { 12 } else { 0 }) + (if cloud.hasColor { 4 } else { 0 }) +
-		(if cloud.hasIntensity { 4 } else { 0 }) + (if cloud.hasClassification { 1 } else { 0 })
+	let recordBytes = 24 + (if hasNormals { 12 } else { 0 }) + (if hasColor { 4 } else { 0 }) +
+		(if hasIntensity { 4 } else { 0 }) + (if hasClassification { 1 } else { 0 })
 	let estCap = match format {
 		.Ascii => 256 + n * 64
 		.Binary => 320 + n * recordBytes
 	}
 	var out = List[U8].WithCapacity(estCap)
-	AppendAscii(out, "# .PCD v0.7 - Point Cloud Data file format\n")
-	AppendAscii(out, "VERSION 0.7\n")
-	AppendAscii(out, fieldsSb.Build() + "\n")
-	AppendAscii(out, sizeSb.Build() + "\n")
-	AppendAscii(out, typeSb.Build() + "\n")
-	AppendAscii(out, countSb.Build() + "\n")
-	AppendAscii(out, "WIDTH " + n.ToString() + "\n")
-	AppendAscii(out, "HEIGHT 1\n")
-	AppendAscii(out, "VIEWPOINT 0 0 0 1 0 0 0\n")
-	AppendAscii(out, "POINTS " + n.ToString() + "\n")
+	AppendAscii(out, """
+		# .PCD v0.7 - Point Cloud Data file format
+		VERSION 0.7
+		FIELDS x y z
+		""")
+	if hasNormals {
+		AppendAscii(out, " normal_x normal_y normal_z")
+	}
+	if hasColor {
+		AppendAscii(out, " rgb")
+	}
+	if hasIntensity {
+		AppendAscii(out, " intensity")
+	}
+	if hasClassification {
+		AppendAscii(out, " label")
+	}
+	AppendAscii(out, "\nSIZE 8 8 8")
+	if hasNormals {
+		AppendAscii(out, " 4 4 4")
+	}
+	if hasColor {
+		AppendAscii(out, " 4")
+	}
+	if hasIntensity {
+		AppendAscii(out, " 4")
+	}
+	if hasClassification {
+		AppendAscii(out, " 1")
+	}
+	AppendAscii(out, "\nTYPE F F F")
+	if hasNormals {
+		AppendAscii(out, " F F F")
+	}
+	if hasColor {
+		AppendAscii(out, " U")
+	}
+	if hasIntensity {
+		AppendAscii(out, " F")
+	}
+	if hasClassification {
+		AppendAscii(out, " U")
+	}
+	AppendAscii(out, "\nCOUNT 1 1 1")
+	if hasNormals {
+		AppendAscii(out, " 1 1 1")
+	}
+	if hasColor {
+		AppendAscii(out, " 1")
+	}
+	if hasIntensity {
+		AppendAscii(out, " 1")
+	}
+	if hasClassification {
+		AppendAscii(out, " 1")
+	}
+	let nStr = n.ToString()
+	AppendAscii(out, "\nWIDTH ")
+	AppendAscii(out, nStr)
+	AppendAscii(out, "\nHEIGHT 1\nVIEWPOINT 0 0 0 1 0 0 0\nPOINTS ")
+	AppendAscii(out, nStr)
 	match format {
-		.Ascii => AppendAscii(out, "DATA ascii\n")
-		.Binary => AppendAscii(out, "DATA binary\n")
+		.Ascii => AppendAscii(out, "\nDATA ascii\n")
+		.Binary => AppendAscii(out, "\nDATA binary\n")
 	}
 
 	match format {
 		.Ascii => {
-			i = 0
+			var i: I64 = 0
 			for i < n {
-				let p = cloud.points[i]
+				let p = pts[i]
+				if !p.IsFinite() {
+					return .Err(PointCloudError.MalformedData("cannot encode non-finite point coordinates to PCD"))
+				}
+				if hasNormals &&
+						(!math.IsFinite(p.nx as F64) || !math.IsFinite(p.ny as F64) || !math.IsFinite(p.nz as F64)) {
+					return .Err(PointCloudError.MalformedData("cannot encode non-finite point normal to PCD"))
+				}
+				if hasIntensity && !math.IsFinite(p.intensity as F64) {
+					return .Err(PointCloudError.MalformedData("cannot encode non-finite intensity to PCD"))
+				}
 				let sb = StringBuilder.WithCapacity(96)
 				sb.Append(p.x.ToString())
 				sb.Append(" ")
 				sb.Append(p.y.ToString())
 				sb.Append(" ")
 				sb.Append(p.z.ToString())
-				if cloud.hasNormals {
+				if hasNormals {
 					sb.Append(" ")
 					sb.Append(p.nx.ToString())
 					sb.Append(" ")
@@ -180,15 +136,15 @@ pub fun EncodePcd(cloud: PointCloud, format: PcdFormat) -> List[U8] ! PointCloud
 					sb.Append(" ")
 					sb.Append(p.nz.ToString())
 				}
-				if cloud.hasColor {
+				if hasColor {
 					sb.Append(" ")
 					sb.Append(PackRgbU32(p.r, p.g, p.b).ToString())
 				}
-				if cloud.hasIntensity {
+				if hasIntensity {
 					sb.Append(" ")
 					sb.Append(p.intensity.ToString())
 				}
-				if cloud.hasClassification {
+				if hasClassification {
 					sb.Append(" ")
 					sb.Append(p.classification.ToString())
 				}
@@ -198,35 +154,42 @@ pub fun EncodePcd(cloud: PointCloud, format: PcdFormat) -> List[U8] ! PointCloud
 			}
 		}
 		.Binary => {
-			let pts = cloud.points
-			let hasNormals = cloud.hasNormals
-			let hasColor = cloud.hasColor
-			let hasIntensity = cloud.hasIntensity
-			let hasClassification = cloud.hasClassification
 			var chunk: Array[U8, 4096] = Array.Zero()
 			var cpos: I64 = 0
-			i = 0
+			var i: I64 = 0
 			for i < n {
 				if cpos + recordBytes > 4096 {
 					out.AppendSlice(chunk[0..cpos])
 					cpos = 0
 				}
 				let p = pts[i]
+				if !p.IsFinite() {
+					return .Err(PointCloudError.MalformedData("cannot encode non-finite point coordinates to PCD"))
+				}
 				PutF64LE(var chunk, cpos, p.x)
 				PutF64LE(var chunk, cpos + 8, p.y)
 				PutF64LE(var chunk, cpos + 16, p.z)
 				cpos += 24
 				if hasNormals {
+					if !math.IsFinite(p.nx as F64) || !math.IsFinite(p.ny as F64) || !math.IsFinite(p.nz as F64) {
+						return .Err(PointCloudError.MalformedData("cannot encode non-finite point normal to PCD"))
+					}
 					PutF32LE(var chunk, cpos, p.nx)
 					PutF32LE(var chunk, cpos + 4, p.ny)
 					PutF32LE(var chunk, cpos + 8, p.nz)
 					cpos += 12
 				}
 				if hasColor {
-					PutU32LE(var chunk, cpos, PackRgbU32(p.r, p.g, p.b))
+					chunk[cpos] = p.b
+					chunk[cpos + 1] = p.g
+					chunk[cpos + 2] = p.r
+					chunk[cpos + 3] = 0u8
 					cpos += 4
 				}
 				if hasIntensity {
+					if !math.IsFinite(p.intensity as F64) {
+						return .Err(PointCloudError.MalformedData("cannot encode non-finite intensity to PCD"))
+					}
 					PutF32LE(var chunk, cpos, p.intensity)
 					cpos += 4
 				}
@@ -243,580 +206,4 @@ pub fun EncodePcd(cloud: PointCloud, format: PcdFormat) -> List[U8] ! PointCloud
 	}
 
 	.Ok(out)
-}
-
-fun ReadPcdBinScalarF64(data: Slice[U8], off: I64, size: I64, ftype: U8) -> F64 ! PointCloudError {
-	let v = if ftype == b'F' {
-		if size == 4 {
-			ReadF32LE(data, off) as F64
-		} else if size == 8 {
-			ReadF64LE(data, off)
-		} else {
-			return .Err(PointCloudError.InvalidHeader("unsupported PCD float field size"))
-		}
-	} else if ftype == b'I' {
-		if size == 1 {
-			data[off] as I8 as F64
-		} else if size == 2 {
-			ReadI16LE(data, off) as F64
-		} else if size == 4 {
-			ReadI32LE(data, off) as F64
-		} else if size == 8 {
-			ReadI64LE(data, off) as F64
-		} else {
-			return .Err(PointCloudError.InvalidHeader("unsupported PCD signed int field size"))
-		}
-	} else if ftype == b'U' {
-		if size == 1 {
-			data[off] as F64
-		} else if size == 2 {
-			ReadU16LE(data, off) as F64
-		} else if size == 4 {
-			ReadU32LE(data, off) as F64
-		} else if size == 8 {
-			ReadU64LE(data, off) as F64
-		} else {
-			return .Err(PointCloudError.InvalidHeader("unsupported PCD unsigned int field size"))
-		}
-	} else {
-		return .Err(PointCloudError.InvalidHeader("unsupported PCD field type"))
-	}
-	if !math.IsFinite(v) {
-		return .Err(PointCloudError.MalformedData("non-finite numeric value in PCD binary payload"))
-	}
-	.Ok(v)
-}
-
-fun ReadPcdBinPackedRgb(data: Slice[U8], off: I64, size: I64, ftype: U8) -> U32 ! PointCloudError {
-	if size != 4 || (ftype != b'U' && ftype != b'F' && ftype != b'I') {
-		return .Err(PointCloudError.InvalidHeader("PCD rgb field must be 4 bytes"))
-	}
-	.Ok(ReadU32LE(data, off))
-}
-
-fun ParsePcdAsciiPackedRgb(tok: String, ftype: U8) -> U32 ! PointCloudError {
-	if ftype == b'U' {
-		match U32.Parse(tok) {
-			.Some(v) => .Ok(v)
-			.None => .Err(PointCloudError.MalformedData("invalid PCD uint32 rgb token"))
-		}
-	} else if ftype == b'I' {
-		match I32.Parse(tok) {
-			.Some(v) => .Ok(v as U32)
-			.None => .Err(PointCloudError.MalformedData("invalid PCD int32 rgb token"))
-		}
-	} else if ftype == b'F' {
-		let fv = try ParseFiniteF64(tok, "rgb")
-		.Ok((fv as F32).ToBits())
-	} else {
-		.Err(PointCloudError.InvalidHeader("unsupported PCD rgb field type"))
-	}
-}
-
-/// Decodes a PCD v0.7 (`ascii` or `binary`) buffer into a `PointCloud` with strict fail-closed validation.
-pub fun DecodePcd(data: Slice[U8]) -> PointCloud ! PointCloudError {
-	if data.Len() == 0 {
-		return .Err(PointCloudError.InvalidHeader("empty PCD input"))
-	}
-
-	var pos: I64 = 0
-	var versionOk = false
-	var fieldNames = List[String].New()
-	var fieldSizes = List[I64].New()
-	var fieldTypes = List[U8].New()
-	var fieldCounts = List[I64].New()
-	var width: I64 = -1
-	var height: I64 = -1
-	var pointCount: I64 = -1
-	var dataFormat: ?PcdFormat = .None
-
-	for pos < data.Len() {
-		if pos > MAX_HEADER_BYTES {
-			return .Err(PointCloudError.InvalidHeader("PCD header exceeds maximum allowed size"))
-		}
-		match NextLine(data, pos) {
-			.None => break
-			.Some(item) => {
-				let line = item.0
-				pos = item.1
-				let trimmed = line.Trim()
-				if trimmed.Len() == 0 || trimmed.ByteAt(0) == b'#' {
-					continue
-				}
-				let toks = SplitWs(trimmed)
-				if toks.Len() == 0 {
-					continue
-				}
-				let kw = toks[0]
-				if kw == "VERSION" {
-					if toks.Len() != 2 {
-						return .Err(PointCloudError.InvalidHeader("malformed PCD VERSION header"))
-					}
-					if toks[1] != "0.7" && toks[1] != ".7" {
-						return .Err(PointCloudError.UnsupportedFormat("unsupported PCD version: " + toks[1]))
-					}
-					versionOk = true
-				} else if kw == "FIELDS" {
-					if toks.Len() < 2 {
-						return .Err(PointCloudError.InvalidHeader("empty PCD FIELDS header"))
-					}
-					fieldNames.Clear()
-					var i: I64 = 1
-					for i < toks.Len() {
-						fieldNames.Push(toks[i])
-						i += 1
-					}
-				} else if kw == "SIZE" {
-					if toks.Len() < 2 {
-						return .Err(PointCloudError.InvalidHeader("empty PCD SIZE header"))
-					}
-					fieldSizes.Clear()
-					var i: I64 = 1
-					for i < toks.Len() {
-						let sz = try ParseNonNegI64(toks[i], "SIZE")
-						if sz != 1 && sz != 2 && sz != 4 && sz != 8 {
-							return .Err(PointCloudError.InvalidHeader("invalid PCD field SIZE (must be 1, 2, 4, or 8)"))
-						}
-						fieldSizes.Push(sz)
-						i += 1
-					}
-				} else if kw == "TYPE" {
-					if toks.Len() < 2 {
-						return .Err(PointCloudError.InvalidHeader("empty PCD TYPE header"))
-					}
-					fieldTypes.Clear()
-					var i: I64 = 1
-					for i < toks.Len() {
-						let t = toks[i]
-						if t.Len() != 1 {
-							return .Err(PointCloudError.InvalidHeader("invalid PCD field TYPE: " + t))
-						}
-						let b = t.ByteAt(0)
-						if b != b'F' && b != b'I' && b != b'U' {
-							return .Err(PointCloudError.InvalidHeader("invalid PCD field TYPE: " + t))
-						}
-						fieldTypes.Push(b)
-						i += 1
-					}
-				} else if kw == "COUNT" {
-					if toks.Len() < 2 {
-						return .Err(PointCloudError.InvalidHeader("empty PCD COUNT header"))
-					}
-					fieldCounts.Clear()
-					var i: I64 = 1
-					for i < toks.Len() {
-						let c = try ParseNonNegI64(toks[i], "COUNT")
-						if c < 1 {
-							return .Err(PointCloudError.InvalidHeader("PCD COUNT must be >= 1"))
-						}
-						fieldCounts.Push(c)
-						i += 1
-					}
-				} else if kw == "WIDTH" {
-					if toks.Len() != 2 {
-						return .Err(PointCloudError.InvalidHeader("malformed PCD WIDTH header"))
-					}
-					width = try ParseNonNegI64(toks[1], "WIDTH")
-				} else if kw == "HEIGHT" {
-					if toks.Len() != 2 {
-						return .Err(PointCloudError.InvalidHeader("malformed PCD HEIGHT header"))
-					}
-					height = try ParseNonNegI64(toks[1], "HEIGHT")
-				} else if kw == "VIEWPOINT" {
-					if toks.Len() != 8 {
-						return .Err(PointCloudError.InvalidHeader("malformed PCD VIEWPOINT header (expected 7 values)"))
-					}
-					var i: I64 = 1
-					for i < 8 {
-						_ = try ParseFiniteF64(toks[i], "VIEWPOINT")
-						i += 1
-					}
-				} else if kw == "POINTS" {
-					if toks.Len() != 2 {
-						return .Err(PointCloudError.InvalidHeader("malformed PCD POINTS header"))
-					}
-					pointCount = try ParseNonNegI64(toks[1], "POINTS")
-				} else if kw == "DATA" {
-					if toks.Len() != 2 {
-						return .Err(PointCloudError.InvalidHeader("malformed PCD DATA header"))
-					}
-					if toks[1] == "ascii" {
-						dataFormat = .Some(.Ascii)
-					} else if toks[1] == "binary" {
-						dataFormat = .Some(.Binary)
-					} else if toks[1] == "binary_compressed" {
-						return .Err(PointCloudError.UnsupportedFormat("PCD binary_compressed is not supported"))
-					} else {
-						return .Err(PointCloudError.InvalidHeader("unknown PCD DATA format: " + toks[1]))
-					}
-					break
-				} else {
-					return .Err(PointCloudError.InvalidHeader("unrecognized PCD header keyword: " + kw))
-				}
-			}
-		}
-	}
-
-	if !versionOk {
-		return .Err(PointCloudError.InvalidHeader("missing PCD VERSION 0.7 header"))
-	}
-	let fmt = match dataFormat {
-		.Some(f) => f
-		.None => return .Err(PointCloudError.InvalidHeader("missing PCD DATA header"))
-	}
-	let numFields = fieldNames.Len()
-	if numFields == 0 || fieldSizes.Len() != numFields || fieldTypes.Len() != numFields {
-		return .Err(PointCloudError.InvalidHeader("PCD FIELDS/SIZE/TYPE length mismatch or missing"))
-	}
-	if fieldCounts.Len() == 0 {
-		var i: I64 = 0
-		for i < numFields {
-			fieldCounts.Push(1)
-			i += 1
-		}
-	} else if fieldCounts.Len() != numFields {
-		return .Err(PointCloudError.InvalidHeader("PCD COUNT length mismatch"))
-	}
-	if width < 0 || height < 0 || pointCount < 0 {
-		return .Err(PointCloudError.InvalidHeader("PCD missing WIDTH, HEIGHT, or POINTS"))
-	}
-	let wh = match CheckedMulI64(width, height) {
-		.Some(v) => v
-		.None => return .Err(PointCloudError.Overflow("PCD WIDTH * HEIGHT overflow"))
-	}
-	if wh != pointCount {
-		return .Err(PointCloudError.InvalidHeader("PCD POINTS does not equal WIDTH * HEIGHT"))
-	}
-	if pointCount > MAX_DECODE_POINTS {
-		return .Err(PointCloudError.Overflow("PCD point count exceeds safety limit"))
-	}
-
-	var fields = List[PcdField].WithCapacity(numFields)
-	var hasX = false
-	var hasY = false
-	var hasZ = false
-	var hasColor = false
-	var hasNormals = false
-	var hasIntensity = false
-	var hasClass = false
-	var totalCols: I64 = 0
-	var rowStride: I64 = 0
-
-	var fi: I64 = 0
-	for fi < numFields {
-		let sz = fieldSizes[fi]
-		let ft = fieldTypes[fi]
-		let cnt = fieldCounts[fi]
-		if ft == b'F' && sz != 4 && sz != 8 {
-			return .Err(PointCloudError.InvalidHeader("PCD float field must have SIZE 4 or 8"))
-		}
-		let role = ClassifyPcdField(fieldNames[fi])
-		match role {
-			.X => hasX = true
-			.Y => hasY = true
-			.Z => hasZ = true
-			.Nx => hasNormals = true
-			.Ny => hasNormals = true
-			.Nz => hasNormals = true
-			.RgbPacked => hasColor = true
-			.R => hasColor = true
-			.G => hasColor = true
-			.B => hasColor = true
-			.Intensity => hasIntensity = true
-			.Classification => hasClass = true
-			.Skip => {}
-		}
-		match CheckedMulI64(sz, cnt) {
-			.Some(fieldBytes) => {
-				if fieldBytes > I64.MAX - rowStride {
-					return .Err(PointCloudError.Overflow("PCD row stride overflow"))
-				}
-				rowStride += fieldBytes
-			}
-			.None => return .Err(PointCloudError.Overflow("PCD field byte size overflow"))
-		}
-		if cnt > I64.MAX - totalCols {
-			return .Err(PointCloudError.Overflow("PCD total column count overflow"))
-		}
-		totalCols += cnt
-		fields.Push(PcdField{
-			name: fieldNames[fi]
-			size: sz
-			fieldType: ft
-			count: cnt
-			role: role
-		})
-		fi += 1
-	}
-
-	if !hasX || !hasY || !hasZ {
-		return .Err(PointCloudError.InvalidHeader("PCD FIELDS must include x, y, and z"))
-	}
-
-	var points = List[Point3D].New()
-	match fmt {
-		.Binary => {
-			let needed = match CheckedMulI64(pointCount, rowStride) {
-				.Some(v) => v
-				.None => return .Err(PointCloudError.Overflow("PCD binary payload size overflow"))
-			}
-			let rem = data.Len() - pos
-			if rem < needed {
-				return .Err(PointCloudError.TruncatedData("PCD binary payload shorter than declared POINTS"))
-			}
-			if rem != needed {
-				return .Err(PointCloudError.MalformedData("PCD binary payload has trailing unexpected bytes"))
-			}
-			points = List[Point3D].WithCapacity(pointCount)
-			// Fast path for standard contiguous F64 XYZ + optional F32 normals / U32 rgb / F32 intensity / U8 label
-			var isStdLayout = false
-			var stdHasNormals = false
-			var stdHasColor = false
-			var stdHasIntensity = false
-			var stdHasClass = false
-			if fields.Len() >= 3 && fields[0].role == .X && fields[0].size == 8 &&
-					fields[0].fieldType == b'F' && fields[0].count == 1 && fields[1].role == .Y &&
-					fields[1].size == 8 && fields[1].fieldType == b'F' && fields[1].count == 1 &&
-					fields[2].role == .Z && fields[2].size == 8 && fields[2].fieldType == b'F' &&
-					fields[2].count == 1 {
-				var idx: I64 = 3
-				if idx + 2 < fields.Len() && fields[idx].role == .Nx &&
-						fields[idx].size == 4 && fields[idx].fieldType == b'F' &&
-						fields[idx].count == 1 && fields[idx + 1].role == .Ny &&
-						fields[idx + 1].size == 4 && fields[idx + 1].fieldType == b'F' &&
-						fields[idx + 1].count == 1 && fields[idx + 2].role == .Nz &&
-						fields[idx + 2].size == 4 && fields[idx + 2].fieldType == b'F' &&
-						fields[idx + 2].count == 1 {
-					stdHasNormals = true
-					idx += 3
-				}
-				if idx < fields.Len() && fields[idx].role == .RgbPacked &&
-						fields[idx].size == 4 &&
-						(fields[idx].fieldType == b'U' || fields[idx].fieldType == b'F' || fields[idx].fieldType == b'I') &&
-						fields[idx].count == 1 {
-					stdHasColor = true
-					idx += 1
-				}
-				if idx < fields.Len() && fields[idx].role == .Intensity &&
-						fields[idx].size == 4 && fields[idx].fieldType == b'F' &&
-						fields[idx].count == 1 {
-					stdHasIntensity = true
-					idx += 1
-				}
-				if idx < fields.Len() && fields[idx].role == .Classification &&
-						fields[idx].size == 1 && fields[idx].fieldType == b'U' &&
-						fields[idx].count == 1 {
-					stdHasClass = true
-					idx += 1
-				}
-				isStdLayout = idx == fields.Len()
-			}
-
-			if isStdLayout {
-				var i: I64 = 0
-				var cursor = pos
-				for i < pointCount {
-					let x = ReadF64LE(data, cursor)
-					let y = ReadF64LE(data, cursor + 8)
-					let z = ReadF64LE(data, cursor + 16)
-					if !math.IsFinite(x) || !math.IsFinite(y) || !math.IsFinite(z) {
-						return .Err(PointCloudError.MalformedData("non-finite numeric value in PCD binary payload"))
-					}
-					var off = cursor + 24
-					var nx = 0.0f32
-					var ny = 0.0f32
-					var nz = 0.0f32
-					if stdHasNormals {
-						nx = ReadF32LE(data, off)
-						ny = ReadF32LE(data, off + 4)
-						nz = ReadF32LE(data, off + 8)
-						if !math.IsFinite(nx as F64) || !math.IsFinite(ny as F64) || !math.IsFinite(nz as F64) {
-							return .Err(PointCloudError.MalformedData("non-finite numeric value in PCD binary payload"))
-						}
-						off += 12
-					}
-					var r = 0u8
-					var g = 0u8
-					var b = 0u8
-					if stdHasColor {
-						let packed = ReadU32LE(data, off)
-						r = ((packed >> 16u32) & 0xFFu32) as U8
-						g = ((packed >> 8u32) & 0xFFu32) as U8
-						b = (packed & 0xFFu32) as U8
-						off += 4
-					}
-					var intensity = 0.0f32
-					if stdHasIntensity {
-						intensity = ReadF32LE(data, off)
-						if !math.IsFinite(intensity as F64) {
-							return .Err(PointCloudError.MalformedData("non-finite numeric value in PCD binary payload"))
-						}
-						off += 4
-					}
-					var cls = 0u8
-					if stdHasClass {
-						cls = data[off]
-					}
-					points.Push(Point3D{
-						x: x
-						y: y
-						z: z
-						intensity: intensity
-						r: r
-						g: g
-						b: b
-						nx: nx
-						ny: ny
-						nz: nz
-						classification: cls
-					})
-					cursor += rowStride
-					i += 1
-				}
-			} else {
-				var i: I64 = 0
-				var cursor = pos
-				for i < pointCount {
-					var pt = Point3D.New(0.0, 0.0, 0.0)
-					var k: I64 = 0
-					for k < fields.Len() {
-						let f = fields[k]
-						match f.role {
-							.X => pt.x = try ReadPcdBinScalarF64(data, cursor, f.size, f.fieldType)
-							.Y => pt.y = try ReadPcdBinScalarF64(data, cursor, f.size, f.fieldType)
-							.Z => pt.z = try ReadPcdBinScalarF64(data, cursor, f.size, f.fieldType)
-							.Nx => pt.nx = try ReadPcdBinScalarF64(data, cursor, f.size, f.fieldType) as F32
-							.Ny => pt.ny = try ReadPcdBinScalarF64(data, cursor, f.size, f.fieldType) as F32
-							.Nz => pt.nz = try ReadPcdBinScalarF64(data, cursor, f.size, f.fieldType) as F32
-							.RgbPacked => {
-								let packed = try ReadPcdBinPackedRgb(data, cursor, f.size, f.fieldType)
-								let rgb = UnpackRgbU32(packed)
-								pt.r = rgb.0
-								pt.g = rgb.1
-								pt.b = rgb.2
-							}
-							.R => {
-								let v = try ReadPcdBinScalarF64(data, cursor, f.size, f.fieldType)
-								if v < 0.0 || v > 255.0 {
-									return .Err(PointCloudError.MalformedData("PCD r value out of range 0..255"))
-								}
-								pt.r = math.Round(v) as I64 as U8
-							}
-							.G => {
-								let v = try ReadPcdBinScalarF64(data, cursor, f.size, f.fieldType)
-								if v < 0.0 || v > 255.0 {
-									return .Err(PointCloudError.MalformedData("PCD g value out of range 0..255"))
-								}
-								pt.g = math.Round(v) as I64 as U8
-							}
-							.B => {
-								let v = try ReadPcdBinScalarF64(data, cursor, f.size, f.fieldType)
-								if v < 0.0 || v > 255.0 {
-									return .Err(PointCloudError.MalformedData("PCD b value out of range 0..255"))
-								}
-								pt.b = math.Round(v) as I64 as U8
-							}
-							.Intensity => pt.intensity = try ReadPcdBinScalarF64(data, cursor, f.size, f.fieldType) as F32
-							.Classification => {
-								let v = try ReadPcdBinScalarF64(data, cursor, f.size, f.fieldType)
-								if v < 0.0 || v > 255.0 {
-									return .Err(PointCloudError.MalformedData("PCD classification value out of range 0..255"))
-								}
-								pt.classification = math.Round(v) as I64 as U8
-							}
-							.Skip => {}
-						}
-						cursor += f.size * f.count
-						k += 1
-					}
-					points.Push(pt)
-					i += 1
-				}
-			}
-		}
-		.Ascii => {
-			let maxPossible = if pointCount == 0 {
-				0
-			} else {
-				(data.Len() - pos) / 5 + 1
-			}
-			if pointCount > maxPossible {
-				return .Err(PointCloudError.TruncatedData("PCD ASCII payload too short for declared POINTS"))
-			}
-			points = List[Point3D].WithCapacity(pointCount)
-			var readCount: I64 = 0
-			for readCount < pointCount {
-				match NextLine(data, pos) {
-					.None => return .Err(PointCloudError.TruncatedData("unexpected EOF in PCD ASCII payload"))
-					.Some(item) => {
-						pos = item.1
-						let toks = SplitWs(item.0)
-						if toks.Len() == 0 {
-							continue
-						}
-						if toks.Len() != totalCols {
-							return .Err(PointCloudError.MalformedData("PCD ASCII row token count mismatch"))
-						}
-						var pt = Point3D.New(0.0, 0.0, 0.0)
-						var col: I64 = 0
-						var k: I64 = 0
-						for k < fields.Len() {
-							let f = fields[k]
-							let tok = toks[col]
-							match f.role {
-								.X => pt.x = try ParseFiniteF64(tok, "x")
-								.Y => pt.y = try ParseFiniteF64(tok, "y")
-								.Z => pt.z = try ParseFiniteF64(tok, "z")
-								.Nx => pt.nx = try ParseFiniteF64(tok, "normal_x") as F32
-								.Ny => pt.ny = try ParseFiniteF64(tok, "normal_y") as F32
-								.Nz => pt.nz = try ParseFiniteF64(tok, "normal_z") as F32
-								.RgbPacked => {
-									let packed = try ParsePcdAsciiPackedRgb(tok, f.fieldType)
-									let rgb = UnpackRgbU32(packed)
-									pt.r = rgb.0
-									pt.g = rgb.1
-									pt.b = rgb.2
-								}
-								.R => pt.r = try ParseU8Checked(tok, "r")
-								.G => pt.g = try ParseU8Checked(tok, "g")
-								.B => pt.b = try ParseU8Checked(tok, "b")
-								.Intensity => pt.intensity = try ParseFiniteF64(tok, "intensity") as F32
-								.Classification => pt.classification = try ParseU8Checked(tok, "label")
-								.Skip => {
-									var c: I64 = 0
-									for c < f.count {
-										_ = try ParseFiniteF64(toks[col + c], f.name)
-										c += 1
-									}
-								}
-							}
-							col += f.count
-							k += 1
-						}
-						points.Push(pt)
-						readCount += 1
-					}
-				}
-			}
-			for pos < data.Len() {
-				match NextLine(data, pos) {
-					.None => break
-					.Some(item) => {
-						pos = item.1
-						if SplitWs(item.0).Len() > 0 {
-							return .Err(PointCloudError.MalformedData("PCD ASCII payload has extra rows beyond POINTS"))
-						}
-					}
-				}
-			}
-		}
-	}
-
-	.Ok(PointCloud{
-		points: points
-		hasColor: hasColor
-		hasNormals: hasNormals
-		hasIntensity: hasIntensity
-		hasClassification: hasClass
-	})
 }

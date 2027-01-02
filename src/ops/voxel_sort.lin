@@ -1,0 +1,151 @@
+//! Voxel grid key types and iterative sorting helpers (`pointcloud.ops`).
+
+import core.math
+
+struct VoxelEntry {
+	ix: I64
+	iy: I64
+	iz: I64
+	ptIdx: I64
+}
+
+struct VoxelKey {
+	key: U64
+	ptIdx: I64
+}
+
+fun CmpVoxelEntry(a: VoxelEntry, b: VoxelEntry) -> Ordering {
+	if a.ix != b.ix {
+		return if a.ix < b.ix { .Less } else { .Greater }
+	}
+	if a.iy != b.iy {
+		return if a.iy < b.iy { .Less } else { .Greater }
+	}
+	if a.iz != b.iz {
+		return if a.iz < b.iz { .Less } else { .Greater }
+	}
+	if a.ptIdx < b.ptIdx {
+		.Less
+	} else if a.ptIdx > b.ptIdx {
+		.Greater
+	} else {
+		.Equal
+	}
+}
+
+@Inline
+@NoGC
+fun VoxelKeyLess(a: VoxelKey, b: VoxelKey) -> Bool {
+	a.key < b.key || (a.key == b.key && a.ptIdx < b.ptIdx)
+}
+
+@NoGC
+fun InsertionSortVoxelKeys(arr: List[VoxelKey], lo: I64, hi: I64) {
+	var i = lo + 1
+	for i <= hi {
+		let key = arr[i]
+		var j = i - 1
+		for j >= lo && VoxelKeyLess(key, arr[j]) {
+			arr.Set(j + 1, arr[j])
+			j -= 1
+		}
+		arr.Set(j + 1, key)
+		i += 1
+	}
+}
+
+@NoGC
+fun SortVoxelKeys(arr: List[VoxelKey]) {
+	let n = arr.Len()
+	if n <= 1 {
+		return
+	}
+	if n <= 24 {
+		InsertionSortVoxelKeys(arr, 0, n - 1)
+		return
+	}
+	var loStack: Array[I64, 64] = Array.Zero()
+	var hiStack: Array[I64, 64] = Array.Zero()
+	var sp: I64 = 1
+	loStack[0] = 0
+	hiStack[0] = n - 1
+	for sp > 0 {
+		sp -= 1
+		var lo = loStack[sp]
+		var hi = hiStack[sp]
+		for hi - lo > 20 {
+			let mid = lo + ((hi - lo) >> 1)
+			let a = arr[lo]
+			let b = arr[mid]
+			let c = arr[hi]
+			var pivot = b
+			if VoxelKeyLess(a, b) {
+				if VoxelKeyLess(b, c) {
+					pivot = b
+				} else if VoxelKeyLess(a, c) {
+					pivot = c
+				} else {
+					pivot = a
+				}
+			} else {
+				if VoxelKeyLess(a, c) {
+					pivot = a
+				} else if VoxelKeyLess(b, c) {
+					pivot = c
+				} else {
+					pivot = b
+				}
+			}
+			var i = lo
+			var j = hi
+			for i <= j {
+				for VoxelKeyLess(arr[i], pivot) {
+					i += 1
+				}
+				for VoxelKeyLess(pivot, arr[j]) {
+					j -= 1
+				}
+				if i <= j {
+					let tmp = arr[i]
+					arr.Set(i, arr[j])
+					arr.Set(j, tmp)
+					i += 1
+					j -= 1
+				}
+			}
+			let leftLen = j - lo
+			let rightLen = hi - i
+			if leftLen > rightLen {
+				if lo < j {
+					loStack[sp] = lo
+					hiStack[sp] = j
+					sp += 1
+				}
+				lo = i
+			} else {
+				if i < hi {
+					loStack[sp] = i
+					hiStack[sp] = hi
+					sp += 1
+				}
+				hi = j
+			}
+		}
+		if lo < hi {
+			InsertionSortVoxelKeys(arr, lo, hi)
+		}
+	}
+}
+
+@Inline
+@NoGC
+fun ClampRoundU8(v: F64) -> U8 {
+	let r = math.Round(v)
+	if r <= 0.0 {
+		return 0u8
+	}
+	if r >= 255.0 {
+		return 255u8
+	}
+	r as I64 as U8
+}

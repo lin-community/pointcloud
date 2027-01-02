@@ -1,0 +1,218 @@
+//! Balanced 3D KD-Tree construction and query API (`pointcloud.spatial`).
+
+import core.math
+import pointcloud.types { Point3D; PointCloud; Vec3 }
+
+struct KdNode {
+	x: F64
+	y: F64
+	z: F64
+	pointIdx: I64
+	left: I64
+	right: I64
+	axis: I64
+}
+
+/// Balanced 3D KD-Tree supporting exact k-nearest-neighbor and spherical radius queries.
+pub struct KdTree3D {
+	nodes: List[KdNode]
+	root: I64
+	count: I64
+}
+
+def KdTree3D {
+	/// Builds a balanced 3D KD-Tree from all points in `cloud`.
+	pub fun Build(cloud: PointCloud) -> KdTree3D {
+		KdTree3D.BuildFromPoints(cloud.AsSlice())
+	}
+
+	/// Builds a balanced 3D KD-Tree from a slice of `Point3D`.
+	pub fun BuildFromPoints(points: Slice[Point3D]) -> KdTree3D {
+		let n = points.Len()
+		if n == 0 {
+			return KdTree3D{ nodes: []; root: -1; count: 0 }
+		}
+		let xs = List[F64].WithCapacity(n)
+		let ys = List[F64].WithCapacity(n)
+		let zs = List[F64].WithCapacity(n)
+		let order = List[I64].WithCapacity(n)
+		var i: I64 = 0
+		for i < n {
+			let p = points[i]
+			xs.Push(p.x)
+			ys.Push(p.y)
+			zs.Push(p.z)
+			order.Push(i)
+			i += 1
+		}
+		let nodes = List[KdNode].WithCapacity(n)
+		let root = KdBuildRecursive(nodes, xs, ys, zs, order, 0, n)
+		KdTree3D{ nodes: nodes; root: root; count: n }
+	}
+
+	/// Returns the number of indexed points.
+	@Inline
+	@NoGC
+	pub fun Len(self) -> I64 {
+		self.count
+	}
+
+	/// Returns `true` if the tree indexes zero points.
+	@Inline
+	@NoGC
+	pub fun IsEmpty(self) -> Bool {
+		self.count == 0
+	}
+
+	/// Returns the single nearest point to `query`, or `.None` if the tree is empty.
+	pub fun Nearest(self, query: Vec3) -> ?NeighborResult {
+		if self.root < 0 || !query.IsFinite() {
+			return .None
+		}
+		let res = KdSearchNearest1(self.nodes, self.root, query.x, query.y, query.z)
+		if res.index < 0 {
+			return .None
+		}
+		.Some(NeighborResult.New(res.index, res.distSq))
+	}
+
+	/// Returns up to `k` nearest points to `query`, sorted ascending by `(distSq, index)`.
+	pub fun NearestK(self, query: Vec3, k: I64) -> List[NeighborResult] {
+		if k <= 0 || self.root < 0 || !query.IsFinite() {
+			return []
+		}
+		let cap = if k < self.count { k } else { self.count }
+		if cap == 1 {
+			let res = KdSearchNearest1(self.nodes, self.root, query.x, query.y, query.z)
+			if res.index < 0 {
+				return []
+			}
+			var one = List[NeighborResult].WithCapacity(1)
+			one.Push(NeighborResult.New(res.index, res.distSq))
+			return one
+		}
+		if cap <= 64 {
+			return KdSearchKnnSmall(self.nodes, self.root, query.x, query.y, query.z, cap)
+		}
+		KdSearchKnnLarge(self.nodes, self.root, query.x, query.y, query.z, cap)
+	}
+
+	/// Returns all points within inclusive Euclidean `radius` of `query`, sorted ascending by `(distSq, index)`.
+	pub fun RadiusSearch(self, query: Vec3, radius: F64) -> List[NeighborResult] {
+		if self.root < 0 || !query.IsFinite() || !math.IsFinite(radius) || radius < 0.0 {
+			return []
+		}
+		let r2 = radius * radius
+		let out = KdSearchRadius(self.nodes, self.root, query.x, query.y, query.z, r2)
+		SortNeighbors(out)
+		out
+	}
+}
+
+fun KdBuildRecursive(
+	nodes: List[KdNode],
+	xs: List[F64],
+	ys: List[F64],
+	zs: List[F64],
+	order: List[I64],
+	lo: I64,
+	hi: I64,
+) -> I64 {
+	if lo >= hi {
+		return -1
+	}
+	if lo + 1 == hi {
+		let ptIdx = order[lo]
+		let nodeIdx = nodes.Len()
+		nodes.Push(KdNode{
+			x: xs[ptIdx]
+			y: ys[ptIdx]
+			z: zs[ptIdx]
+			pointIdx: ptIdx
+			left: -1
+			right: -1
+			axis: 0
+		})
+		return nodeIdx
+	}
+
+	// Pick split axis with largest bounding spread
+	let p0 = order[lo]
+	var minX = xs[p0]
+	var maxX = minX
+	var minY = ys[p0]
+	var maxY = minY
+	var minZ = zs[p0]
+	var maxZ = minZ
+	var i = lo + 1
+	for i < hi {
+		let pi = order[i]
+		let x = xs[pi]
+		let y = ys[pi]
+		let z = zs[pi]
+		if x < minX {
+			minX = x
+		}
+		if x > maxX {
+			maxX = x
+		}
+		if y < minY {
+			minY = y
+		}
+		if y > maxY {
+			maxY = y
+		}
+		if z < minZ {
+			minZ = z
+		}
+		if z > maxZ {
+			maxZ = z
+		}
+		i += 1
+	}
+	let dx = maxX - minX
+	let dy = maxY - minY
+	let dz = maxZ - minZ
+	var axis: I64 = 0
+	if dy >= dx && dy >= dz {
+		axis = 1
+	} else if dz >= dx && dz >= dy {
+		axis = 2
+	}
+
+	let mid = lo + ((hi - lo) >> 1)
+	if axis == 0 {
+		QuickSelectAxis(order, xs, lo, hi, mid)
+	} else if axis == 1 {
+		QuickSelectAxis(order, ys, lo, hi, mid)
+	} else {
+		QuickSelectAxis(order, zs, lo, hi, mid)
+	}
+
+	let ptIdx = order[mid]
+	let px = xs[ptIdx]
+	let py = ys[ptIdx]
+	let pz = zs[ptIdx]
+	let nodeIdx = nodes.Len()
+	nodes.Push(KdNode{
+		x: px
+		y: py
+		z: pz
+		pointIdx: ptIdx
+		left: -1
+		right: -1
+		axis: axis
+	})
+	let leftIdx = KdBuildRecursive(nodes, xs, ys, zs, order, lo, mid)
+	let rightIdx = KdBuildRecursive(nodes, xs, ys, zs, order, mid + 1, hi)
+	nodes.Set(nodeIdx, KdNode{
+		x: px
+		y: py
+		z: pz
+		pointIdx: ptIdx
+		left: leftIdx
+		right: rightIdx
+		axis: axis
+	})
+	nodeIdx
+}

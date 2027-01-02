@@ -1,0 +1,308 @@
+//! Compact 3D point cloud container (`PointCloud`) (`pointcloud.types`).
+
+/// Compact 3D point cloud container with optional attribute flags and geometric utilities.
+pub struct PointCloud {
+	pub points: List[Point3D]
+	pub hasColor: Bool
+	pub hasNormals: Bool
+	pub hasIntensity: Bool
+	pub hasClassification: Bool
+}
+
+def PointCloud {
+	/// Creates an empty `PointCloud`.
+	pub fun New() -> PointCloud {
+		PointCloud{
+			points: []
+			hasColor: false
+			hasNormals: false
+			hasIntensity: false
+			hasClassification: false
+		}
+	}
+
+	/// Creates an empty `PointCloud` with pre-allocated capacity for `cap` points.
+	pub fun WithCapacity(cap: I64) -> PointCloud {
+		let c = if cap > 0 { cap } else { 0 }
+		PointCloud{
+			points: List[Point3D].WithCapacity(c)
+			hasColor: false
+			hasNormals: false
+			hasIntensity: false
+			hasClassification: false
+		}
+	}
+
+	/// Creates a `PointCloud` from a slice of `Point3D`, copying the elements.
+	pub fun FromPoints(pts: Slice[Point3D]) -> PointCloud {
+		let out = List[Point3D].WithCapacity(pts.Len())
+		var hasColor = false
+		var hasNormals = false
+		var hasIntensity = false
+		var hasClass = false
+		var i: I64 = 0
+		for i < pts.Len() {
+			let p = pts[i]
+			out.Push(p)
+			if p.r != 0u8 || p.g != 0u8 || p.b != 0u8 {
+				hasColor = true
+			}
+			if p.nx != 0.0f32 || p.ny != 0.0f32 || p.nz != 0.0f32 {
+				hasNormals = true
+			}
+			if p.intensity != 0.0f32 {
+				hasIntensity = true
+			}
+			if p.classification != 0u8 {
+				hasClass = true
+			}
+			i += 1
+		}
+		PointCloud{
+			points: out
+			hasColor: hasColor
+			hasNormals: hasNormals
+			hasIntensity: hasIntensity
+			hasClassification: hasClass
+		}
+	}
+
+	/// Returns the number of points in the cloud.
+	pub fun Len(self) -> I64 {
+		self.points.Len()
+	}
+
+	/// Returns `true` when the cloud contains zero points.
+	pub fun IsEmpty(self) -> Bool {
+		self.points.Len() == 0
+	}
+
+	/// Appends a point to the cloud.
+	pub fun Push(var self, p: Point3D) {
+		self.points.Push(p)
+	}
+
+	/// Returns the point at index `idx`, or `.None` if out of range.
+	pub fun Get(self, idx: I64) -> ?Point3D {
+		self.points.Get(idx)
+	}
+
+	/// Replaces the point at index `idx`.
+	pub fun Set(var self, idx: I64, p: Point3D) {
+		self.points.Set(idx, p)
+	}
+
+	/// Returns a read-only slice view over all points.
+	pub fun AsSlice(self) -> Slice[Point3D] {
+		self.points[0..self.points.Len()]
+	}
+
+	/// Removes all points while retaining capacity and attribute flags.
+	pub fun Clear(var self) {
+		self.points.Clear()
+	}
+
+	/// Returns a deep copy of this point cloud.
+	pub fun Clone(self) -> PointCloud {
+		let out = List[Point3D].WithCapacity(self.points.Len())
+		var i: I64 = 0
+		for i < self.points.Len() {
+			out.Push(self.points[i])
+			i += 1
+		}
+		PointCloud{
+			points: out
+			hasColor: self.hasColor
+			hasNormals: self.hasNormals
+			hasIntensity: self.hasIntensity
+			hasClassification: self.hasClassification
+		}
+	}
+
+	/// Computes the axis-aligned bounding box of all points, or `.None` if empty.
+	pub fun Bounds(self) -> ?Aabb3D {
+		let n = self.points.Len()
+		if n == 0 {
+			return .None
+		}
+		let p0 = self.points[0]
+		var minX = p0.x
+		var minY = p0.y
+		var minZ = p0.z
+		var maxX = p0.x
+		var maxY = p0.y
+		var maxZ = p0.z
+		var i: I64 = 1
+		for i < n {
+			let p = self.points[i]
+			if p.x < minX {
+				minX = p.x
+			}
+			if p.y < minY {
+				minY = p.y
+			}
+			if p.z < minZ {
+				minZ = p.z
+			}
+			if p.x > maxX {
+				maxX = p.x
+			}
+			if p.y > maxY {
+				maxY = p.y
+			}
+			if p.z > maxZ {
+				maxZ = p.z
+			}
+			i += 1
+		}
+		.Some(Aabb3D{
+			minX: minX
+			minY: minY
+			minZ: minZ
+			maxX: maxX
+			maxY: maxY
+			maxZ: maxZ
+		})
+	}
+
+	/// Computes the arithmetic centroid of all points, or `.None` if empty.
+	pub fun Centroid(self) -> ?Vec3 {
+		let n = self.points.Len()
+		if n == 0 {
+			return .None
+		}
+		var sx = 0.0
+		var sy = 0.0
+		var sz = 0.0
+		var i: I64 = 0
+		for i < n {
+			let p = self.points[i]
+			sx += p.x
+			sy += p.y
+			sz += p.z
+			i += 1
+		}
+		let inv = 1.0 / n as F64
+		.Some(Vec3{ x: sx * inv; y: sy * inv; z: sz * inv })
+	}
+
+	/// Returns a new point cloud with all positions (and normals when present) transformed by `m`.
+	pub fun Transform(self, m: Mat4) -> PointCloud {
+		let n = self.points.Len()
+		let out = List[Point3D].WithCapacity(n)
+		var i: I64 = 0
+		for i < n {
+			let p = self.points[i]
+			let tp = m.TransformPoint(p.Position())
+			var nx = p.nx
+			var ny = p.ny
+			var nz = p.nz
+			if self.hasNormals {
+				let tn = m.TransformNormal(p.Normal())
+				nx = tn.x as F32
+				ny = tn.y as F32
+				nz = tn.z as F32
+			}
+			out.Push(Point3D{
+				x: tp.x
+				y: tp.y
+				z: tp.z
+				intensity: p.intensity
+				r: p.r
+				g: p.g
+				b: p.b
+				nx: nx
+				ny: ny
+				nz: nz
+				classification: p.classification
+			})
+			i += 1
+		}
+		PointCloud{
+			points: out
+			hasColor: self.hasColor
+			hasNormals: self.hasNormals
+			hasIntensity: self.hasIntensity
+			hasClassification: self.hasClassification
+		}
+	}
+
+	/// Transforms all points (and normals when present) in place by `m`.
+	pub fun TransformInPlace(var self, m: Mat4) {
+		let n = self.points.Len()
+		var i: I64 = 0
+		for i < n {
+			let p = self.points[i]
+			let tp = m.TransformPoint(p.Position())
+			var nx = p.nx
+			var ny = p.ny
+			var nz = p.nz
+			if self.hasNormals {
+				let tn = m.TransformNormal(p.Normal())
+				nx = tn.x as F32
+				ny = tn.y as F32
+				nz = tn.z as F32
+			}
+			self.points.Set(i, Point3D{
+				x: tp.x
+				y: tp.y
+				z: tp.z
+				intensity: p.intensity
+				r: p.r
+				g: p.g
+				b: p.b
+				nx: nx
+				ny: ny
+				nz: nz
+				classification: p.classification
+			})
+			i += 1
+		}
+	}
+
+	/// Returns a new point cloud translated by `(dx, dy, dz)`.
+	pub fun Translate(self, dx: F64, dy: F64, dz: F64) -> PointCloud {
+		self.Transform(Mat4.Translation(dx, dy, dz))
+	}
+
+	/// Returns a new point cloud containing only points inside (inclusive) `bounds`.
+	pub fun CropBox(self, bounds: Aabb3D) -> PointCloud {
+		let out = List[Point3D].New()
+		var i: I64 = 0
+		for i < self.points.Len() {
+			let p = self.points[i]
+			if bounds.Contains(p.Position()) {
+				out.Push(p)
+			}
+			i += 1
+		}
+		PointCloud{
+			points: out
+			hasColor: self.hasColor
+			hasNormals: self.hasNormals
+			hasIntensity: self.hasIntensity
+			hasClassification: self.hasClassification
+		}
+	}
+
+	/// Returns a new point cloud containing the points at the specified valid indices.
+	pub fun SelectIndices(self, indices: Slice[I64]) -> PointCloud {
+		let out = List[Point3D].WithCapacity(indices.Len())
+		let n = self.points.Len()
+		var i: I64 = 0
+		for i < indices.Len() {
+			let idx = indices[i]
+			if idx >= 0 && idx < n {
+				out.Push(self.points[idx])
+			}
+			i += 1
+		}
+		PointCloud{
+			points: out
+			hasColor: self.hasColor
+			hasNormals: self.hasNormals
+			hasIntensity: self.hasIntensity
+			hasClassification: self.hasClassification
+		}
+	}
+}

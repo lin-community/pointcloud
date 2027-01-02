@@ -1,6 +1,6 @@
 [package]
 name = "pointcloud"
-version = "0.1.3"
+version = "0.1.4"
 lin = ">=0.22.0"
 entry = "src"
 description = "Pure-Lin 3D point cloud processing library with KD-Tree/Octree spatial indexing, voxel downsampling, SOR, Jacobi normal estimation, RANSAC plane fitting, and PLY/PCD/LAS codecs."

@@ -1,0 +1,296 @@
+//! Iterative KD-Tree search kernels: 1-NN, small/large k-NN, and spherical radius (`pointcloud.spatial`).
+
+import core.math
+
+@NoGC
+fun KdSearchNearest1(nodes: List[KdNode], root: I64, qx: F64, qy: F64, qz: F64) -> HeapEntry {
+	var bestIdx: I64 = -1
+	var bestD2 = 1e308
+	var nodeStack: Array[I64, 64] = Array.Zero()
+	var minD2Stack: Array[F64, 64] = Array.Zero()
+	var sp: I64 = 1
+	nodeStack[0] = root
+	minD2Stack[0] = 0.0
+
+	for sp > 0 {
+		sp -= 1
+		let planeMin = minD2Stack[sp]
+		if planeMin > bestD2 {
+			continue
+		}
+		var cur = nodeStack[sp]
+		for cur >= 0 {
+			let node = nodes[cur]
+			let dx = qx - node.x
+			let dy = qy - node.y
+			let dz = qz - node.z
+			let d2 = dx * dx + dy * dy + dz * dz
+			if d2 < bestD2 || (d2 == bestD2 && (bestIdx < 0 || node.pointIdx < bestIdx)) {
+				bestD2 = d2
+				bestIdx = node.pointIdx
+			}
+
+			let diff = if node.axis == 0 {
+				dx
+			} else if node.axis == 1 {
+				dy
+			} else {
+				dz
+			}
+			let nearChild = if diff <= 0.0 { node.left } else { node.right }
+			let farChild = if diff <= 0.0 { node.right } else { node.left }
+
+			if farChild >= 0 {
+				let pd2 = diff * diff
+				if pd2 <= bestD2 && sp < 64 {
+					nodeStack[sp] = farChild
+					minD2Stack[sp] = pd2
+					sp += 1
+				}
+			}
+			cur = nearChild
+		}
+	}
+	HeapEntry{ index: bestIdx; distSq: bestD2 }
+}
+
+fun KdSearchKnnSmall(nodes: List[KdNode], root: I64, qx: F64, qy: F64, qz: F64, k: I64) -> List[NeighborResult] {
+	var hIdx: Array[I64, 64] = Array.Zero()
+	var hD2: Array[F64, 64] = Array.Zero()
+	var hLen: I64 = 0
+
+	var nodeStack: Array[I64, 64] = Array.Zero()
+	var minD2Stack: Array[F64, 64] = Array.Zero()
+	var sp: I64 = 1
+	nodeStack[0] = root
+	minD2Stack[0] = 0.0
+
+	for sp > 0 {
+		sp -= 1
+		if hLen == k && minD2Stack[sp] > hD2[0] {
+			continue
+		}
+		var cur = nodeStack[sp]
+		for cur >= 0 {
+			let node = nodes[cur]
+			let dx = qx - node.x
+			let dy = qy - node.y
+			let dz = qz - node.z
+			let d2 = dx * dx + dy * dy + dz * dz
+			let pi = node.pointIdx
+
+			if hLen < k {
+				var idx = hLen
+				hLen += 1
+				for idx > 0 {
+					let par = (idx - 1) >> 1
+					if PairIsWorse(d2, pi, hD2[par], hIdx[par]) {
+						hD2[idx] = hD2[par]
+						hIdx[idx] = hIdx[par]
+						idx = par
+					} else {
+						break
+					}
+				}
+				hD2[idx] = d2
+				hIdx[idx] = pi
+			} else if PairIsWorse(hD2[0], hIdx[0], d2, pi) {
+				var idx: I64 = 0
+				for {
+					let left = (idx << 1) + 1
+					if left >= hLen {
+						break
+					}
+					let right = left + 1
+					var largest = left
+					var largestD2 = hD2[left]
+					var largestIdx = hIdx[left]
+					if right < hLen && PairIsWorse(hD2[right], hIdx[right], largestD2, largestIdx) {
+						largest = right
+						largestD2 = hD2[right]
+						largestIdx = hIdx[right]
+					}
+					if PairIsWorse(largestD2, largestIdx, d2, pi) {
+						hD2[idx] = largestD2
+						hIdx[idx] = largestIdx
+						idx = largest
+					} else {
+						break
+					}
+				}
+				hD2[idx] = d2
+				hIdx[idx] = pi
+			}
+
+			let diff = if node.axis == 0 {
+				dx
+			} else if node.axis == 1 {
+				dy
+			} else {
+				dz
+			}
+			let nearChild = if diff <= 0.0 { node.left } else { node.right }
+			let farChild = if diff <= 0.0 { node.right } else { node.left }
+
+			if farChild >= 0 {
+				let pd2 = diff * diff
+				if (hLen < k || pd2 <= hD2[0]) && sp < 64 {
+					nodeStack[sp] = farChild
+					minD2Stack[sp] = pd2
+					sp += 1
+				}
+			}
+			cur = nearChild
+		}
+	}
+
+	// In-place heapsort: pop max-heap elements into ascending order in hIdx/hD2[0..hLen]
+	var rem = hLen
+	for rem > 0 {
+		rem -= 1
+		let topIdx = hIdx[0]
+		let topD2 = hD2[0]
+		if rem > 0 {
+			let lastIdx = hIdx[rem]
+			let lastD2 = hD2[rem]
+			var idx: I64 = 0
+			for {
+				let left = (idx << 1) + 1
+				if left >= rem {
+					break
+				}
+				let right = left + 1
+				var largest = left
+				var largestD2 = hD2[left]
+				var largestIdx = hIdx[left]
+				if right < rem && PairIsWorse(hD2[right], hIdx[right], largestD2, largestIdx) {
+					largest = right
+					largestD2 = hD2[right]
+					largestIdx = hIdx[right]
+				}
+				if PairIsWorse(largestD2, largestIdx, lastD2, lastIdx) {
+					hD2[idx] = largestD2
+					hIdx[idx] = largestIdx
+					idx = largest
+				} else {
+					break
+				}
+			}
+			hD2[idx] = lastD2
+			hIdx[idx] = lastIdx
+		}
+		hIdx[rem] = topIdx
+		hD2[rem] = topD2
+	}
+
+	let out = List[NeighborResult].WithCapacity(hLen)
+	var i: I64 = 0
+	for i < hLen {
+		let d2 = hD2[i]
+		out.Push(NeighborResult{ index: hIdx[i]; distSq: d2; dist: math.Sqrt(d2) })
+		i += 1
+	}
+	out
+}
+
+fun KdSearchKnnLarge(nodes: List[KdNode], root: I64, qx: F64, qy: F64, qz: F64, k: I64) -> List[NeighborResult] {
+	let heap = List[HeapEntry].WithCapacity(k)
+	var nodeStack: Array[I64, 64] = Array.Zero()
+	var minD2Stack: Array[F64, 64] = Array.Zero()
+	var sp: I64 = 1
+	nodeStack[0] = root
+	minD2Stack[0] = 0.0
+
+	for sp > 0 {
+		sp -= 1
+		if heap.Len() == k && minD2Stack[sp] > heap[0].distSq {
+			continue
+		}
+		var cur = nodeStack[sp]
+		for cur >= 0 {
+			let node = nodes[cur]
+			let dx = qx - node.x
+			let dy = qy - node.y
+			let dz = qz - node.z
+			let d2 = dx * dx + dy * dy + dz * dz
+			let cand = HeapEntry{ index: node.pointIdx; distSq: d2 }
+
+			if heap.Len() < k {
+				heap.Push(cand)
+				HeapSiftUp(heap, heap.Len() - 1)
+			} else if HeapIsWorse(heap[0], cand) {
+				heap.Set(0, cand)
+				HeapSiftDown(heap, 0)
+			}
+
+			let diff = if node.axis == 0 {
+				dx
+			} else if node.axis == 1 {
+				dy
+			} else {
+				dz
+			}
+			let nearChild = if diff <= 0.0 { node.left } else { node.right }
+			let farChild = if diff <= 0.0 { node.right } else { node.left }
+
+			if farChild >= 0 {
+				let pd2 = diff * diff
+				if (heap.Len() < k || pd2 <= heap[0].distSq) && sp < 64 {
+					nodeStack[sp] = farChild
+					minD2Stack[sp] = pd2
+					sp += 1
+				}
+			}
+			cur = nearChild
+		}
+	}
+
+	let out = List[NeighborResult].WithCapacity(heap.Len())
+	var i: I64 = 0
+	for i < heap.Len() {
+		let e = heap[i]
+		out.Push(NeighborResult.New(e.index, e.distSq))
+		i += 1
+	}
+	SortNeighbors(out)
+	out
+}
+
+fun KdSearchRadius(nodes: List[KdNode], root: I64, qx: F64, qy: F64, qz: F64, r2: F64) -> List[NeighborResult] {
+	var stack: Array[I64, 64] = Array.Zero()
+	var sp: I64 = 1
+	stack[0] = root
+	let out = List[NeighborResult].WithCapacity(32)
+
+	for sp > 0 {
+		sp -= 1
+		var cur = stack[sp]
+		for cur >= 0 {
+			let node = nodes[cur]
+			let dx = qx - node.x
+			let dy = qy - node.y
+			let dz = qz - node.z
+			let d2 = dx * dx + dy * dy + dz * dz
+			if d2 <= r2 {
+				out.Push(NeighborResult.New(node.pointIdx, d2))
+			}
+
+			let diff = if node.axis == 0 {
+				dx
+			} else if node.axis == 1 {
+				dy
+			} else {
+				dz
+			}
+			let nearChild = if diff <= 0.0 { node.left } else { node.right }
+			let farChild = if diff <= 0.0 { node.right } else { node.left }
+
+			if farChild >= 0 && diff * diff <= r2 && sp < 64 {
+				stack[sp] = farChild
+				sp += 1
+			}
+			cur = nearChild
+		}
+	}
+	out
+}

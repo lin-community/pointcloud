@@ -76,6 +76,10 @@ jobs:
             exit 1
           fi
 
+      - name: Speed tests
+        shell: bash
+        run: lin test --no-cache --opt speed -v .
+
       - name: Race tests (Linux)
         if: runner.os == 'Linux'
         shell: bash

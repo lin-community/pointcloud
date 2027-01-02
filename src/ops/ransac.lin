@@ -1,0 +1,335 @@
+//! Deterministic RANSAC 3D plane fitting with least-squares refinement (`pointcloud.ops`).
+
+import core.math
+import pointcloud.types { PointCloud; PointCloudError; Vec3 }
+
+/// 3D plane equation `nx*x + ny*y + nz*z + d = 0` with unit normal `||(nx, ny, nz)|| = 1`.
+pub struct PlaneModel {
+	pub nx: F64
+	pub ny: F64
+	pub nz: F64
+	pub d: F64
+}
+
+def PlaneModel {
+	/// Returns the unit plane normal as `Vec3`.
+	@Inline
+	@NoGC
+	pub fun Normal(self) -> Vec3 {
+		Vec3.New(self.nx, self.ny, self.nz)
+	}
+
+	/// Returns signed perpendicular distance from point `p` to this plane.
+	@Inline
+	@NoGC
+	pub fun SignedDistance(self, p: Vec3) -> F64 {
+		self.nx * p.x + self.ny * p.y + self.nz * p.z + self.d
+	}
+
+	/// Returns unsigned perpendicular distance from point `p` to this plane.
+	@Inline
+	@NoGC
+	pub fun DistanceToPoint(self, p: Vec3) -> F64 {
+		math.Abs(self.SignedDistance(p))
+	}
+}
+
+/// Output of deterministic RANSAC plane segmentation.
+pub struct PlaneRansacResult {
+	pub plane: PlaneModel
+	pub inlierIndices: List[I64]
+	pub outlierIndices: List[I64]
+}
+
+struct SplitMix64 {
+	state: U64
+}
+
+def SplitMix64 {
+	@Inline
+	@NoGC
+	fun New(seed: U64) -> SplitMix64 {
+		SplitMix64{ state: seed }
+	}
+
+	@Inline
+	@NoGC
+	fun NextU64(var self) -> U64 {
+		self.state = self.state + 0x9E3779B97F4A7C15u64
+		var z = self.state
+		z = (z ^ (z >> 30u64)) * 0xBF58476D1CE4E5B9u64
+		z = (z ^ (z >> 27u64)) * 0x94D049BB133111EBu64
+		z ^ (z >> 31u64)
+	}
+
+	@Inline
+	@NoGC
+	fun NextIndex(var self, bound: I64) -> I64 {
+		let b = bound as U64
+		(self.NextU64() % b) as I64
+	}
+}
+
+@Inline
+@NoGC
+fun CanonicalPlane(n: Vec3, d: F64) -> PlaneModel {
+	let cn = CanonicalizeNormal(n)
+	let flipped = cn.Dot(n) < 0.0
+	PlaneModel{
+		nx: cn.x
+		ny: cn.y
+		nz: cn.z
+		d: if flipped { -d } else { d }
+	}
+}
+
+struct Xyz {
+	x: F64
+	y: F64
+	z: F64
+}
+
+@NoGC
+fun EvalPlaneInliersXyz(
+	xyz: List[Xyz],
+	n: I64,
+	nx: F64,
+	ny: F64,
+	nz: F64,
+	d: F64,
+	threshSq: F64,
+	bestCount: I64,
+) -> struct(I64, F64) {
+	var count: I64 = 0
+	var resSq = 0.0
+	var blockStart: I64 = 0
+	for blockStart < n {
+		// Exact early bailout: impossible to reach bestCount even if every remaining point is an inlier
+		if count + (n - blockStart) < bestCount {
+			return .(-1, 0.0)
+		}
+		var blockEnd = blockStart + 64
+		if blockEnd > n {
+			blockEnd = n
+		}
+		var j = blockStart
+		for j < blockEnd {
+			let p = xyz[j]
+			let s = nx * p.x + ny * p.y + nz * p.z + d
+			let s2 = s * s
+			if s2 <= threshSq {
+				count += 1
+				resSq += s2
+			}
+			j += 1
+		}
+		blockStart = blockEnd
+	}
+	.(count, resSq)
+}
+
+@NoGC
+fun FitPlaneLeastSquaresXyz(xyz: List[Xyz], indices: List[I64]) -> ?PlaneModel {
+	let m = indices.Len()
+	if m < 3 {
+		return .None
+	}
+	var cx = 0.0
+	var cy = 0.0
+	var cz = 0.0
+	var i: I64 = 0
+	for i < m {
+		let p = xyz[indices[i]]
+		cx += p.x
+		cy += p.y
+		cz += p.z
+		i += 1
+	}
+	let inv = 1.0 / m as F64
+	cx *= inv
+	cy *= inv
+	cz *= inv
+
+	var cxx = 0.0
+	var cxy = 0.0
+	var cxz = 0.0
+	var cyy = 0.0
+	var cyz = 0.0
+	var czz = 0.0
+	i = 0
+	for i < m {
+		let p = xyz[indices[i]]
+		let dx = p.x - cx
+		let dy = p.y - cy
+		let dz = p.z - cz
+		cxx += dx * dx
+		cxy += dx * dy
+		cxz += dx * dz
+		cyy += dy * dy
+		cyz += dy * dz
+		czz += dz * dz
+		i += 1
+	}
+
+	let eig = JacobiEigen3x3(cxx * inv, cxy * inv, cxz * inv, cyy * inv, cyz * inv, czz * inv)
+	match eig.vectors[0].Normalize() {
+		.None => .None
+		.Some(u) => {
+			let d = -(u.x * cx + u.y * cy + u.z * cz)
+			.Some(CanonicalPlane(u, d))
+		}
+	}
+}
+
+/// Fits a dominant 3D plane using deterministic RANSAC (with total-least-squares inlier refinement).
+pub fun FitPlaneRansac(
+	cloud: PointCloud,
+	distanceThreshold: F64,
+	maxIterations: I64,
+	seed: U64,
+) -> PlaneRansacResult ! PointCloudError {
+	if !math.IsFinite(distanceThreshold) || distanceThreshold <= 0.0 {
+		return .Err(PointCloudError.InvalidArg("distanceThreshold must be finite and > 0"))
+	}
+	if maxIterations < 1 {
+		return .Err(PointCloudError.InvalidArg("maxIterations must be >= 1"))
+	}
+	let n = cloud.Len()
+	if n < 3 {
+		return .Err(PointCloudError.EmptyCloud("point cloud must contain at least 3 points for plane fitting"))
+	}
+
+	// Extract compact 24-byte XYZ records once (2.67x smaller than 64-byte Point3D, 1 bounds check per point)
+	let pts = cloud.points
+	let xyz = List[Xyz].WithCapacity(n)
+	var pi: I64 = 0
+	for pi < n {
+		let p = pts[pi]
+		xyz.Push(Xyz{ x: p.x; y: p.y; z: p.z })
+		pi += 1
+	}
+
+	let threshSq = distanceThreshold * distanceThreshold
+	var rng = SplitMix64.New(seed)
+	var bestCount: I64 = 0
+	var bestResSq = 1e300
+	var bestPlane = PlaneModel{
+		nx: 0.0
+		ny: 0.0
+		nz: 1.0
+		d: 0.0
+	}
+
+	var iter: I64 = 0
+	for iter < maxIterations {
+		let i0 = rng.NextIndex(n)
+		var i1 = rng.NextIndex(n)
+		if i1 == i0 {
+			i1 = (i0 + 1) % n
+		}
+		var i2 = rng.NextIndex(n)
+		if i2 == i0 || i2 == i1 {
+			i2 = (i1 + 1) % n
+			if i2 == i0 {
+				i2 = (i2 + 1) % n
+			}
+		}
+
+		let p0 = xyz[i0]
+		let p1 = xyz[i1]
+		let p2 = xyz[i2]
+		let e1x = p1.x - p0.x
+		let e1y = p1.y - p0.y
+		let e1z = p1.z - p0.z
+		let e2x = p2.x - p0.x
+		let e2y = p2.y - p0.y
+		let e2z = p2.z - p0.z
+		let cx = e1y * e2z - e1z * e2y
+		let cy = e1z * e2x - e1x * e2z
+		let cz = e1x * e2y - e1y * e2x
+		let crossLenSq = cx * cx + cy * cy + cz * cz
+		if crossLenSq > 1e-20 {
+			let crossLen = math.Sqrt(crossLenSq)
+			if math.IsFinite(crossLen) && crossLen > 1e-15 {
+				let invLen = 1.0 / crossLen
+				let ux = cx * invLen
+				let uy = cy * invLen
+				let uz = cz * invLen
+				let d = -(ux * p0.x + uy * p0.y + uz * p0.z)
+				let eval = EvalPlaneInliersXyz(xyz, n, ux, uy, uz, d, threshSq, bestCount)
+				let count = eval.0
+				let resSq = eval.1
+				if count > bestCount || (count == bestCount && resSq < bestResSq) {
+					bestCount = count
+					bestResSq = resSq
+					bestPlane = CanonicalPlane(Vec3.New(ux, uy, uz), d)
+				}
+			}
+		}
+		iter += 1
+	}
+
+	if bestCount < 3 {
+		return .Err(PointCloudError.DegenerateGeometry("failed to find a non-collinear plane hypothesis"))
+	}
+
+	// Gather raw inliers and refine plane via PCA / total least squares
+	let rawInliers = List[I64].WithCapacity(bestCount)
+	let bnx = bestPlane.nx
+	let bny = bestPlane.ny
+	let bnz = bestPlane.nz
+	let bd = bestPlane.d
+	var i: I64 = 0
+	for i < n {
+		let p = xyz[i]
+		let s = bnx * p.x + bny * p.y + bnz * p.z + bd
+		if s * s <= threshSq {
+			rawInliers.Push(i)
+		}
+		i += 1
+	}
+
+	var finalPlane = bestPlane
+	match FitPlaneLeastSquaresXyz(xyz, rawInliers) {
+		.Some(refined) => {
+			let rnx = refined.nx
+			let rny = refined.ny
+			let rnz = refined.nz
+			let rd = refined.d
+			var refinedCount: I64 = 0
+			var j: I64 = 0
+			for j < n {
+				let p = xyz[j]
+				let s = rnx * p.x + rny * p.y + rnz * p.z + rd
+				if s * s <= threshSq {
+					refinedCount += 1
+				}
+				j += 1
+			}
+			if refinedCount >= rawInliers.Len() {
+				finalPlane = refined
+			}
+		}
+		.None => {}
+	}
+
+	let fnx = finalPlane.nx
+	let fny = finalPlane.ny
+	let fnz = finalPlane.nz
+	let fd = finalPlane.d
+	let inliers = List[I64].WithCapacity(bestCount)
+	let outliers = List[I64].WithCapacity(n - bestCount)
+	i = 0
+	for i < n {
+		let p = xyz[i]
+		let s = fnx * p.x + fny * p.y + fnz * p.z + fd
+		if s * s <= threshSq {
+			inliers.Push(i)
+		} else {
+			outliers.Push(i)
+		}
+		i += 1
+	}
+
+	.Ok(PlaneRansacResult{ plane: finalPlane; inlierIndices: inliers; outlierIndices: outliers })
+}

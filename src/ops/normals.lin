@@ -1,0 +1,308 @@
+//! Surface normal estimation via local k-NN PCA (`pointcloud.ops`).
+
+import core.math
+import pointcloud.spatial { KdTree3D }
+import pointcloud.types { Point3D; PointCloud; PointCloudError; Vec3 }
+
+/// Zero-allocation k-NN PCA normal estimation (`k <= 64`, skips `Sqrt`, sorting, and heap lists).
+@NoGC
+fun OpsEstimateNormalSmall(nodes: List[OpsKdNode], root: I64, qx: F64, qy: F64, qz: F64, k: I64) -> Vec3 {
+	if !math.IsFinite(qx) || !math.IsFinite(qy) || !math.IsFinite(qz) {
+		return Vec3.New(0.0, 0.0, 1.0)
+	}
+	var hD2: Array[F64, 64] = Array.Zero()
+	var hNode: Array[I64, 64] = Array.Zero()
+	var hLen: I64 = 0
+
+	var nodeStack: Array[I64, 64] = Array.Zero()
+	var minD2Stack: Array[F64, 64] = Array.Zero()
+	var sp: I64 = 1
+	nodeStack[0] = root
+	minD2Stack[0] = 0.0
+
+	for sp > 0 {
+		sp -= 1
+		if hLen == k && minD2Stack[sp] > hD2[0] {
+			continue
+		}
+		var cur = nodeStack[sp]
+		for cur >= 0 {
+			let node = nodes[cur]
+			let dx = qx - node.x
+			let dy = qy - node.y
+			let dz = qz - node.z
+			let d2 = dx * dx + dy * dy + dz * dz
+
+			if hLen < k {
+				var idx = hLen
+				hLen += 1
+				for idx > 0 {
+					let par = (idx - 1) >> 1
+					let pD2 = hD2[par]
+					if d2 > pD2 || (d2 == pD2 && node.pointIdx > nodes[hNode[par]].pointIdx) {
+						hD2[idx] = pD2
+						hNode[idx] = hNode[par]
+						idx = par
+					} else {
+						break
+					}
+				}
+				hD2[idx] = d2
+				hNode[idx] = cur
+			} else if d2 < hD2[0] || (d2 == hD2[0] && node.pointIdx < nodes[hNode[0]].pointIdx) {
+				let pi = node.pointIdx
+				var idx: I64 = 0
+				for {
+					let left = (idx << 1) + 1
+					if left >= hLen {
+						break
+					}
+					let right = left + 1
+					var largest = left
+					var largestD2 = hD2[left]
+					var largestNode = hNode[left]
+					if right < hLen {
+						let rD2 = hD2[right]
+						if rD2 > largestD2 ||
+								(rD2 == largestD2 && nodes[hNode[right]].pointIdx > nodes[largestNode].pointIdx) {
+							largest = right
+							largestD2 = rD2
+							largestNode = hNode[right]
+						}
+					}
+					if largestD2 > d2 || (largestD2 == d2 && nodes[largestNode].pointIdx > pi) {
+						hD2[idx] = largestD2
+						hNode[idx] = largestNode
+						idx = largest
+					} else {
+						break
+					}
+				}
+				hD2[idx] = d2
+				hNode[idx] = cur
+			}
+
+			let diff = if node.axis == 0 {
+				dx
+			} else if node.axis == 1 {
+				dy
+			} else {
+				dz
+			}
+			let nearChild = if diff <= 0.0 { node.left } else { node.right }
+			let farChild = if diff <= 0.0 { node.right } else { node.left }
+
+			if farChild >= 0 {
+				let pd2 = diff * diff
+				if (hLen < k || pd2 <= hD2[0]) && sp < 64 {
+					nodeStack[sp] = farChild
+					minD2Stack[sp] = pd2
+					sp += 1
+				}
+			}
+			cur = nearChild
+		}
+	}
+
+	if hLen < 3 {
+		return Vec3.New(0.0, 0.0, 1.0)
+	}
+	var cx = 0.0
+	var cy = 0.0
+	var cz = 0.0
+	var j: I64 = 0
+	for j < hLen {
+		let nd = nodes[hNode[j]]
+		cx += nd.x
+		cy += nd.y
+		cz += nd.z
+		j += 1
+	}
+	let inv = 1.0 / hLen as F64
+	cx *= inv
+	cy *= inv
+	cz *= inv
+
+	var cxx = 0.0
+	var cxy = 0.0
+	var cxz = 0.0
+	var cyy = 0.0
+	var cyz = 0.0
+	var czz = 0.0
+	j = 0
+	for j < hLen {
+		let nd = nodes[hNode[j]]
+		let ex = nd.x - cx
+		let ey = nd.y - cy
+		let ez = nd.z - cz
+		cxx += ex * ex
+		cxy += ex * ey
+		cxz += ex * ez
+		cyy += ey * ey
+		cyz += ey * ez
+		czz += ez * ez
+		j += 1
+	}
+	let eig = JacobiEigen3x3(cxx * inv, cxy * inv, cxz * inv, cyy * inv, cyz * inv, czz * inv)
+	eig.vectors[0]
+}
+
+fun ComputeNeighborhoodNormal(cloud: PointCloud, indices: Slice[I64]) -> Vec3 {
+	let m = indices.Len()
+	if m < 3 {
+		return Vec3.New(0.0, 0.0, 1.0)
+	}
+	let pts = cloud.points
+	var cx = 0.0
+	var cy = 0.0
+	var cz = 0.0
+	var i: I64 = 0
+	for i < m {
+		let p = pts[indices[i]]
+		cx += p.x
+		cy += p.y
+		cz += p.z
+		i += 1
+	}
+	let inv = 1.0 / m as F64
+	cx *= inv
+	cy *= inv
+	cz *= inv
+
+	var cxx = 0.0
+	var cxy = 0.0
+	var cxz = 0.0
+	var cyy = 0.0
+	var cyz = 0.0
+	var czz = 0.0
+	i = 0
+	for i < m {
+		let p = pts[indices[i]]
+		let dx = p.x - cx
+		let dy = p.y - cy
+		let dz = p.z - cz
+		cxx += dx * dx
+		cxy += dx * dy
+		cxz += dx * dz
+		cyy += dy * dy
+		cyz += dy * dz
+		czz += dz * dz
+		i += 1
+	}
+
+	let eig = JacobiEigen3x3(cxx * inv, cxy * inv, cxz * inv, cyy * inv, cyz * inv, czz * inv)
+	eig.vectors[0]
+}
+
+/// Estimates unit surface normals for every point using its `k` nearest neighbors
+/// and a 3×3 covariance matrix Jacobi eigensolver.
+pub fun EstimateNormals(cloud: PointCloud, k: I64) -> PointCloud ! PointCloudError {
+	EstimateNormalsInternal(cloud, k, .None)
+}
+
+/// Estimates surface normals using `k` nearest neighbors and orients them consistently
+/// toward `viewpoint` (`dot(normal, viewpoint - point) >= 0`).
+pub fun EstimateNormalsOriented(cloud: PointCloud, k: I64, viewpoint: Vec3) -> PointCloud ! PointCloudError {
+	if !viewpoint.IsFinite() {
+		return .Err(PointCloudError.InvalidArg("viewpoint must have finite coordinates"))
+	}
+	EstimateNormalsInternal(cloud, k, .Some(viewpoint))
+}
+
+fun EstimateNormalsInternal(cloud: PointCloud, k: I64, viewpoint: ?Vec3) -> PointCloud ! PointCloudError {
+	if k < 3 {
+		return .Err(PointCloudError.InvalidArg("k must be >= 3 for normal estimation"))
+	}
+	let n = cloud.Len()
+	if n < 3 {
+		return .Err(PointCloudError.EmptyCloud("point cloud must contain at least 3 points"))
+	}
+
+	let pts = cloud.points
+	let out = List[Point3D].WithCapacity(n)
+	let effK = if k < n { k } else { n }
+
+	if effK <= 64 {
+		let built = OpsBuildKdTree(pts)
+		let nodes = built.0
+		let root = built.1
+		var i: I64 = 0
+		for i < n {
+			let p = pts[i]
+			var normal = OpsEstimateNormalSmall(nodes, root, p.x, p.y, p.z, effK)
+			match viewpoint {
+				.Some(vp) => {
+					let toVp = Vec3.New(vp.x - p.x, vp.y - p.y, vp.z - p.z)
+					if normal.Dot(toVp) < 0.0 {
+						normal = normal.Scale(-1.0)
+					}
+				}
+				.None => {
+					normal = CanonicalizeNormal(normal)
+				}
+			}
+			out.Push(Point3D{
+				x: p.x
+				y: p.y
+				z: p.z
+				intensity: p.intensity
+				r: p.r
+				g: p.g
+				b: p.b
+				nx: normal.x as F32
+				ny: normal.y as F32
+				nz: normal.z as F32
+				classification: p.classification
+			})
+			i += 1
+		}
+	} else {
+		let tree = KdTree3D.Build(cloud)
+		let nbIdx = List[I64].WithCapacity(effK)
+		var i: I64 = 0
+		for i < n {
+			let p = pts[i]
+			let neighbors = tree.NearestK(p.Position(), effK)
+			nbIdx.Clear()
+			var j: I64 = 0
+			for j < neighbors.Len() {
+				nbIdx.Push(neighbors[j].index)
+				j += 1
+			}
+			var normal = ComputeNeighborhoodNormal(cloud, nbIdx[0..nbIdx.Len()])
+			match viewpoint {
+				.Some(vp) => {
+					let toVp = vp.Sub(p.Position())
+					if normal.Dot(toVp) < 0.0 {
+						normal = normal.Scale(-1.0)
+					}
+				}
+				.None => {
+					normal = CanonicalizeNormal(normal)
+				}
+			}
+			out.Push(Point3D{
+				x: p.x
+				y: p.y
+				z: p.z
+				intensity: p.intensity
+				r: p.r
+				g: p.g
+				b: p.b
+				nx: normal.x as F32
+				ny: normal.y as F32
+				nz: normal.z as F32
+				classification: p.classification
+			})
+			i += 1
+		}
+	}
+
+	.Ok(PointCloud{
+		points: out
+		hasColor: cloud.hasColor
+		hasNormals: true
+		hasIntensity: cloud.hasIntensity
+		hasClassification: cloud.hasClassification
+	})
+}

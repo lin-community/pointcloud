@@ -1,0 +1,208 @@
+//! Axis-aligned 3D bounding box (`Aabb3D`) (`pointcloud.types`).
+
+import core.math
+
+/// Axis-aligned 3D bounding box `[minX, maxX] × [minY, maxY] × [minZ, maxZ]`.
+pub struct Aabb3D {
+	pub minX: F64
+	pub minY: F64
+	pub minZ: F64
+	pub maxX: F64
+	pub maxY: F64
+	pub maxZ: F64
+}
+
+def Aabb3D {
+	/// Creates an AABB from explicit min/max corner coordinates.
+	@Inline
+	@NoGC
+	pub fun New(minX: F64, minY: F64, minZ: F64, maxX: F64, maxY: F64, maxZ: F64) -> Aabb3D {
+		Aabb3D{
+			minX: minX
+			minY: minY
+			minZ: minZ
+			maxX: maxX
+			maxY: maxY
+			maxZ: maxZ
+		}
+	}
+
+	/// Creates a degenerate AABB containing a single point.
+	@Inline
+	@NoGC
+	pub fun FromPoint(p: Vec3) -> Aabb3D {
+		Aabb3D{
+			minX: p.x
+			minY: p.y
+			minZ: p.z
+			maxX: p.x
+			maxY: p.y
+			maxZ: p.z
+		}
+	}
+
+	/// Creates an AABB from center and non-negative half-extents.
+	@Inline
+	@NoGC
+	pub fun FromCenterHalfExtents(center: Vec3, halfExtents: Vec3) -> Aabb3D {
+		let hx = math.Abs(halfExtents.x)
+		let hy = math.Abs(halfExtents.y)
+		let hz = math.Abs(halfExtents.z)
+		Aabb3D{
+			minX: center.x - hx
+			minY: center.y - hy
+			minZ: center.z - hz
+			maxX: center.x + hx
+			maxY: center.y + hy
+			maxZ: center.z + hz
+		}
+	}
+
+	/// Returns `true` when all bounds are finite and `min <= max` along every axis.
+	@Inline
+	@NoGC
+	pub fun IsValid(self) -> Bool {
+		math.IsFinite(self.minX) && math.IsFinite(self.minY) && math.IsFinite(self.minZ) &&
+			math.IsFinite(self.maxX) && math.IsFinite(self.maxY) && math.IsFinite(self.maxZ) &&
+			self.minX <= self.maxX && self.minY <= self.maxY && self.minZ <= self.maxZ
+	}
+
+	/// Returns `true` if `p` lies inside (inclusive) this bounding box.
+	@Inline
+	@NoGC
+	pub fun Contains(self, p: Vec3) -> Bool {
+		p.x >= self.minX && p.x <= self.maxX && p.y >= self.minY && p.y <= self.maxY &&
+			p.z >= self.minZ && p.z <= self.maxZ
+	}
+
+	/// Returns `true` if `self` overlaps `other` (inclusive on boundaries).
+	@Inline
+	@NoGC
+	pub fun Intersects(self, other: Aabb3D) -> Bool {
+		self.minX <= other.maxX && self.maxX >= other.minX && self.minY <= other.maxY &&
+			self.maxY >= other.minY && self.minZ <= other.maxZ && self.maxZ >= other.minZ
+	}
+
+	/// Returns a new AABB expanded to enclose point `p`.
+	@Inline
+	@NoGC
+	pub fun ExpandPoint(self, p: Vec3) -> Aabb3D {
+		Aabb3D{
+			minX: if p.x < self.minX { p.x } else { self.minX }
+			minY: if p.y < self.minY { p.y } else { self.minY }
+			minZ: if p.z < self.minZ { p.z } else { self.minZ }
+			maxX: if p.x > self.maxX { p.x } else { self.maxX }
+			maxY: if p.y > self.maxY { p.y } else { self.maxY }
+			maxZ: if p.z > self.maxZ { p.z } else { self.maxZ }
+		}
+	}
+
+	/// Returns a new AABB enclosing both `self` and `other`.
+	@Inline
+	@NoGC
+	pub fun Union(self, other: Aabb3D) -> Aabb3D {
+		Aabb3D{
+			minX: if other.minX < self.minX {
+				other.minX
+			} else {
+				self.minX
+			}
+			minY: if other.minY < self.minY {
+				other.minY
+			} else {
+				self.minY
+			}
+			minZ: if other.minZ < self.minZ {
+				other.minZ
+			} else {
+				self.minZ
+			}
+			maxX: if other.maxX > self.maxX {
+				other.maxX
+			} else {
+				self.maxX
+			}
+			maxY: if other.maxY > self.maxY {
+				other.maxY
+			} else {
+				self.maxY
+			}
+			maxZ: if other.maxZ > self.maxZ {
+				other.maxZ
+			} else {
+				self.maxZ
+			}
+		}
+	}
+
+	/// Returns the geometric center of the bounding box.
+	@Inline
+	@NoGC
+	pub fun Center(self) -> Vec3 {
+		Vec3{
+			x: 0.5 * (self.minX + self.maxX)
+			y: 0.5 * (self.minY + self.maxY)
+			z: 0.5 * (self.minZ + self.maxZ)
+		}
+	}
+
+	/// Returns the side lengths `(maxX - minX, maxY - minY, maxZ - minZ)`.
+	@Inline
+	@NoGC
+	pub fun Size(self) -> Vec3 {
+		Vec3{
+			x: self.maxX - self.minX
+			y: self.maxY - self.minY
+			z: self.maxZ - self.minZ
+		}
+	}
+
+	/// Returns the half-extents `Size() * 0.5`.
+	@Inline
+	@NoGC
+	pub fun HalfExtents(self) -> Vec3 {
+		Vec3{
+			x: 0.5 * (self.maxX - self.minX)
+			y: 0.5 * (self.maxY - self.minY)
+			z: 0.5 * (self.maxZ - self.minZ)
+		}
+	}
+
+	/// Returns the volume of the bounding box (`0.0` if degenerate).
+	@Inline
+	@NoGC
+	pub fun Volume(self) -> F64 {
+		let sx = self.maxX - self.minX
+		let sy = self.maxY - self.minY
+		let sz = self.maxZ - self.minZ
+		if sx <= 0.0 || sy <= 0.0 || sz <= 0.0 {
+			return 0.0
+		}
+		sx * sy * sz
+	}
+
+	/// Returns the minimum squared Euclidean distance from point `p` to this AABB (`0.0` if inside).
+	@Inline
+	@NoGC
+	pub fun DistSqToPoint(self, p: Vec3) -> F64 {
+		var dx = 0.0
+		if p.x < self.minX {
+			dx = self.minX - p.x
+		} else if p.x > self.maxX {
+			dx = p.x - self.maxX
+		}
+		var dy = 0.0
+		if p.y < self.minY {
+			dy = self.minY - p.y
+		} else if p.y > self.maxY {
+			dy = p.y - self.maxY
+		}
+		var dz = 0.0
+		if p.z < self.minZ {
+			dz = self.minZ - p.z
+		} else if p.z > self.maxZ {
+			dz = p.z - self.maxZ
+		}
+		dx * dx + dy * dy + dz * dz
+	}
+}

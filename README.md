@@ -11,7 +11,7 @@ Add `lin-community/pointcloud` to your `lin.toml`:
 
 ```toml
 [dependencies]
-"lin-community/pointcloud" = ">=0.1.0"
+"lin-community/pointcloud" = ">=0.1.4"
 ```
 
 ## Module Overview
@@ -56,25 +56,25 @@ fun ProcessScan(plyBytes: Slice[U8]) -> List[U8] ! pointcloud.PointCloudError {
 }
 ```
 
-## Benchmarks (`Lin 0.22.0-rc.1`, Apple Silicon `aarch64-macos`)
+## Benchmarks (`Lin 0.22.0`, Apple Silicon `aarch64-macos`)
 
-Measured with `lin bench --opt speed --samples 5 --time 300ms .` (`0.1.1 -> 0.1.2`, `5 -> 0 unsafe`):
+Measured with `lin bench --opt speed --time 100ms --samples 3 .` (`0.1.3 -> 0.1.4`, modularized `<= 391L` files, `0 unsafe`):
 
-| Benchmark | `0.1.1` Median | `0.1.2` Median | Speedup | Allocs (`0.1.1 -> 0.1.2`) |
+| Benchmark | `0.1.3` Median | `0.1.4` Median | `0.1.4` B/op | Allocs (`0.1.3 -> 0.1.4`) |
 |---|---:|---:|---:|---:|
-| `BenchFitPlaneRansac4000` | `3.2 ms` | `762.9 us` | **4.19×** | `24 -> 8` |
-| `BenchPcdBinaryRoundTrip2000` | `1.5 ms` | `417.7 us` | **3.59×** | `84 -> 83` (`357.8 -> 187.5 KB`) |
-| `BenchSor1000` | `5.3 ms` | `1.5 ms` | **3.53×** | `4023 -> 23` (**-99.4%**) |
-| `BenchLasV14RoundTrip2000` | `1.0 ms` | `289.1 us` | **3.46×** | `4 -> 4` |
-| `BenchKdTreeNearest64` | `81.4 us` | `25.2 us` | **3.23×** | `258 -> 0` (**`0 B/op`**) |
-| `BenchPlyBinaryRoundTrip2000` | `1.2 ms` | `397.5 us` | **3.02×** | `57 -> 56` (`331.7 -> 182.9 KB`) |
-| `BenchKdTreeRadius64` | `482.1 us` | `169.1 us` | **2.85×** | `349 -> 350` |
-| `BenchEstimateNormals1000` | `7.2 ms` | `2.7 ms` | **2.67×** | `6012 -> 12` (**-99.8%**) |
-| `BenchOctreeQueryRadius64` | `406.0 us` | `162.6 us` | **2.50×** | `349 -> 351` |
-| `BenchVoxelDownsample4000` | `1.5 ms` | `623.4 us` | **2.41×** | `14 -> 6` |
-| `BenchKdTreeNearestK12_64` | `316.2 us` | `182.7 us` | **1.73×** | `256 -> 129` (**-49.6%**) |
-| `BenchKdTreeBuild4000` | `1.7 ms` | `981.6 us` | **1.73×** | `10 -> 10` |
-| `BenchOctreeBuild4000` | `717.9 us` | `466.7 us` | **1.54×** | `2213 -> 19` (**-99.1%**) |
+| `BenchKdTreeNearest64` | `26.3 us` | `26.3 us` | `0 B` | `0 -> 0` (**`0 B/op`**) |
+| `BenchKdTreeRadius64` | `175.3 us` | `154.1 us` | `95.5 KB` | `350 -> 157` (**-55.1%**) |
+| `BenchOctreeQueryRadius64` | `171.1 us` | `157.2 us` | `95.5 KB` | `350 -> 157` (**-55.1%**) |
+| `BenchKdTreeNearestK12_64` | `188.9 us` | `190.2 us` | `23.0 KB` | `130 -> 128` |
+| `BenchLasV14RoundTrip2000` | `306.2 us` | `303.6 us` | `145.0 KB` | `4 -> 4` |
+| `BenchPlyBinaryRoundTrip2000` | `415.6 us` | `380.7 us` | `182.8 KB` | `56 -> 54` |
+| `BenchPcdBinaryRoundTrip2000` | `437.9 us` | `476.3 us` | `186.9 KB` | `83 -> 65` (**-21.7%**) |
+| `BenchOctreeBuild4000` | `510.4 us` | `457.0 us` | `461.4 KB` | `19 -> 19` |
+| `BenchVoxelDownsample4000` | `615.4 us` | `680.9 us` | `390.7 KB` | `6 -> 6` |
+| `BenchFitPlaneRansac4000` | `799.4 us` | `830.4 us` | `148.7 KB` | `8 -> 8` |
+| `BenchKdTreeBuild4000` | `1.1 ms` | `996.8 us` | `344.0 KB` | `10 -> 10` |
+| `BenchSor1000` | `1.7 ms` | `1.6 ms` | `150.8 KB` | `23 -> 23` |
+| `BenchEstimateNormals1000` | `2.8 ms` | `2.8 ms` | `133.1 KB` | `12 -> 12` |
 
 ## Development & Verification
 
@@ -82,10 +82,12 @@ Measured with `lin bench --opt speed --samples 5 --time 300ms .` (`0.1.1 -> 0.1.
 lin fmt --check .
 lin check --deny-warnings --include-tests .
 lin check --deny-warnings --include-tests --target x86_64-linux .
+lin check --deny-warnings --include-tests --target x86_64-windows .
 lin check --deny-warnings --include-tests --target wasm32-wasi .
 lin test --no-cache -v .
+lin test --no-cache --opt speed -v .
 lin test --no-cache --race -v .
-lin bench --opt speed --samples 5 --time 300ms .
+lin bench --opt speed --time 100ms --samples 3 .
 ```
 
 ## License
